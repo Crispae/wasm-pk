@@ -218,6 +218,8 @@ def copy_dist_to_output(web_dir: Path, output_dir: Path) -> None:
         raise FileNotFoundError(
             f"Vite did not produce a dist/ directory at {dist_dir}"
         )
+    if dist_dir.resolve() == output_dir.resolve():
+        return
     for item in dist_dir.iterdir():
         target = output_dir / item.name
         if item.is_dir():
