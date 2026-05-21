@@ -1,4 +1,4 @@
-FROM rust:1.82-bookworm
+FROM rust:1.85-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
     VIRTUAL_ENV=/opt/venv \
