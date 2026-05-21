@@ -1,23 +1,39 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
     echo "Usage: build_wasm.sh <input_rust_file> <output_dir>"
     exit 1
 fi
 
-INPUT_FILE=$1
-OUTPUT_DIR=$2
+INPUT_FILE=$(realpath "$1")
+OUTPUT_DIR=$(realpath -m "$2")
+WASM_OUT_NAME=${WASM_OUT_NAME:-sbml_model}
 
-# Create a temporary project directory in /tmp (not in mounted volume)
-TEMP_DIR="/tmp/sbml_wasm_build"
+if [ ! -f "$INPUT_FILE" ]; then
+    echo "Input Rust file does not exist: $INPUT_FILE" >&2
+    exit 1
+fi
+
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "cargo is required but was not found in PATH" >&2
+    exit 1
+fi
+
+if ! command -v wasm-pack >/dev/null 2>&1; then
+    echo "wasm-pack is required but was not found in PATH" >&2
+    exit 1
+fi
+
 PROJECT_NAME="sbml_wasm_project"
-rm -rf $TEMP_DIR
-mkdir -p $TEMP_DIR
-cd $TEMP_DIR
+TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/sbml_wasm_build.XXXXXX")
+TEMP_OUTPUT=$(mktemp -d "${TMPDIR:-/tmp}/sbml_wasm_output.XXXXXX")
+trap 'rm -rf "$TEMP_DIR" "$TEMP_OUTPUT"' EXIT
 
-cargo new --lib $PROJECT_NAME
-cd $PROJECT_NAME
+cd "$TEMP_DIR"
+
+cargo new --lib "$PROJECT_NAME" >/dev/null
+cd "$PROJECT_NAME"
 
 # Configure Cargo.toml - replace the entire file
 cat > Cargo.toml <<EOF
@@ -42,12 +58,11 @@ cp "$INPUT_FILE" src/lib.rs
 
 # Build with wasm-pack to a temporary output directory
 echo "Building WASM package..."
-TEMP_OUTPUT="/tmp/wasm_output"
-rm -rf $TEMP_OUTPUT
-wasm-pack build --target web --out-dir "$TEMP_OUTPUT" --out-name "sbml_model"
+wasm-pack build --target web --out-dir "$TEMP_OUTPUT" --out-name "$WASM_OUT_NAME"
 
 # Copy the output to the final destination
 echo "Copying output to $OUTPUT_DIR..."
+rm -rf "$OUTPUT_DIR"
 mkdir -p "$OUTPUT_DIR"
 cp -r "$TEMP_OUTPUT"/* "$OUTPUT_DIR"/
 

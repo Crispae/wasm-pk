@@ -1,5 +1,6 @@
 # Python
 __pycache__/
+.pytest_cache/
 *.pyc
 *.pyo
 *.pyd
@@ -16,6 +17,7 @@ venv/
 
 # Generated Output
 pkg/
+dist/
 runner/target/
 
 # OS

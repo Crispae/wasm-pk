@@ -217,7 +217,9 @@ class TestRustBlockGenerator:
         assert "k1" in result
         assert "k2" in result
         assert "comp1" in result
-        assert "sim_params" in result
+        assert "config.parameters.get" in result
+        assert "0.5f64" in result
+        assert "1.0f64" in result
 
     def test_generate_result_vectors_init(self):
         """Test generating result vector initialization"""

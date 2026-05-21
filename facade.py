@@ -196,13 +196,14 @@ class SbmlToRustConverter:
                 self.species_list, indent="    "
             ),
             "loop_pushes": self.code_generator.generate_result_pushes(
-                self.species_list, indent="            "
+                self.species_list, indent="                "
             ),
             "map_inserts": self.code_generator.generate_hashmap_inserts(
                 self.species_list
             ),
             "n_species": len(self.species_list),
             "gut_idx": self.species_map.get("QGut", 5),  # Default to 5 if not found
+            "species_index_map": dict(self.species_map),
         }
 
         # Add metadata functions for UI/tools

@@ -74,51 +74,146 @@ with open("my_model.rs", "w") as f:
     f.write(rust_code)
 ```
 
-## Docker WASM Build
+## SBML to WASM Static Site Builder
 
-After generating Rust code, you can compile it to WebAssembly using Docker.
+The `sbml2wasm` command converts an SBML file into a deployable static site
+built on top of the React/Vite boilerplate UI:
 
-### Prerequisites
-- Docker installed and running
-- Generated Rust file (e.g., from the Jupyter notebook)
+1. Parse SBML with libSBML.
+2. Generate WASM-compatible Rust that exposes `simulate_experiment(config_json)`.
+3. Compile Rust to WebAssembly with `wasm-pack`.
+4. Drop the WASM artifacts into the React/Vite app at the project root.
+5. Run `npm ci && npm run build` to produce a Vite `dist/` bundle.
+6. Copy `dist/` to the output directory for GitHub Pages.
 
-### Building the Docker Image
+The React/Vite app must:
+
+- Live in the same directory you point `--web-dir` at (or the current dir).
+- Import the WASM module from the project root, e.g.
+  `import init, { simulate_experiment, get_model_metadata } from "../../sbml_model.js"`.
+- Honour the `VITE_BASE` env var if you want GitHub Pages project-site hosting:
+
+  ```ts
+  // vite.config.ts
+  export default defineConfig({
+    base: process.env.VITE_BASE ?? "/",
+    // ...
+  });
+  ```
+
+The generated WASM exposes:
+
+- `simulate_experiment(config_json)` where `config_json` is:
+
+  ```json
+  {
+    "start_time": 0,
+    "end_time": 24,
+    "num_points": 1000,
+    "parameters": { "k1": 0.5, "k2": 1.0 },
+    "events": [
+      { "time": 1.0, "target": "A", "type": "add", "value": 5.0 }
+    ],
+    "periodic_events": [
+      {
+        "start_time": 0,
+        "period": 8,
+        "repetitions": 5,
+        "target": "A",
+        "type": "set",
+        "value": 1.0
+      }
+    ]
+  }
+  ```
+
+- `get_model_metadata()`, `get_species_info()`, `get_parameters_info()`,
+  `get_default_parameters()`.
+
+### Local CLI Usage
 
 ```bash
-docker build -t sbml-wasm .
+python scripts/sbml2wasm.py \
+  --input ./model/model.sbml \
+  --web-dir . \
+  --output ./dist-site \
+  --model-name sbml_model \
+  --vite-base /my-repo/
 ```
 
-### Running the Container
+Useful flags:
 
-**PowerShell (Windows)**
-```powershell
-docker run -v ${PWD}:/app sbml-wasm /app/Notebooks/output/euromix_model.rs /app/pkg
-```
+- `--keep-rust` copies the generated Rust file into the output dir.
+- `--keep-wasm-in-web-dir` leaves the WASM artifacts in the web app directory
+  (handy for `npm run dev`).
+- `--skip-npm-install` skips `npm ci` for repeated local runs.
 
-**Bash/Linux/Mac**
+### Docker Builder Usage
+
+Build the reusable builder image (Rust + wasm-pack + Python + Node.js):
+
 ```bash
-docker run -v $(pwd):/app sbml-wasm /app/Notebooks/output/euromix_model.rs /app/pkg
+docker build -t yourdockerhub/sbml-wasm-builder:latest .
 ```
 
-### Arguments
-1. First argument: Path to the input Rust file (relative to /app in container)
-2. Second argument: Output directory for the WASM package (relative to /app in container)
+Run it against a researcher repo that contains the SBML model and the React
+app at the repo root:
 
-### Output
-The WASM package will be created in the specified output directory with:
-- `sbml_model_bg.wasm` - The compiled WebAssembly binary
-- `sbml_model.js` - JavaScript bindings
-- `sbml_model.d.ts` - TypeScript definitions
-- `package.json` - NPM package metadata
+```bash
+docker run --rm \
+  -e VITE_BASE=/my-repo/ \
+  -v "$PWD:/workspace" \
+  yourdockerhub/sbml-wasm-builder:latest \
+  --input /workspace/model/model.sbml \
+  --web-dir /workspace \
+  --output /workspace/dist \
+  --model-name sbml_model \
+  --vite-base "$VITE_BASE"
+```
 
-### Example Workflow
+The deployable static site is written to `dist/`.
 
-1. Generate Rust code using the notebook
-2. Build Docker image: `docker build -t sbml-wasm .`
-3. Run the build:
-   - **PowerShell**: `docker run -v ${PWD}:/app sbml-wasm /app/Notebooks/output/euromix_model.rs /app/pkg`
-   - **Bash**: `docker run -v $(pwd):/app sbml-wasm /app/Notebooks/output/euromix_model.rs /app/pkg`
-4. The WASM package will be in the `pkg/` directory
+### DockerHub Publishing
+
+This repo includes `.github/workflows/docker-publish.yml`. To publish images
+from GitHub Actions:
+
+1. Create a DockerHub repository, for example `yourdockerhub/sbml-wasm-builder`.
+2. Create a DockerHub access token.
+3. Add these GitHub repository secrets:
+   - `DOCKERHUB_USERNAME`
+   - `DOCKERHUB_TOKEN`
+4. Push to `main` for `latest`, or push a tag like `v0.1.0` for a versioned image.
+
+### Researcher Repository Deployment
+
+A researcher repository is a fork of the React/Vite boilerplate UI plus the
+researcher's SBML file:
+
+```text
+model/
+  model.sbml                 # researcher's SBML model
+package.json                 # boilerplate React/Vite app
+index.html
+vite.config.ts               # must read base from process.env.VITE_BASE
+src/
+  hooks/useWasm.ts           # imports ../../sbml_model.js
+  workers/simulation-worker.ts
+  components/...
+.github/
+  workflows/
+    deploy.yml               # see examples/researcher-repo/deploy.yml
+```
+
+Workflow:
+
+1. Fork the boilerplate UI repository.
+2. Replace `model/model.sbml` with the researcher's SBML file.
+3. Copy `examples/researcher-repo/deploy.yml` to
+   `.github/workflows/deploy.yml`, point it at your published Docker image.
+4. Enable GitHub Pages on the repo with "GitHub Actions" as the source.
+5. Push to `main` — the workflow compiles SBML → WASM → static React bundle
+   and publishes it to `https://<owner>.github.io/<repo>/`.
 
 ## Usage Examples
 
@@ -231,14 +326,11 @@ Optimize expressions with CSE.
 Run the test suite:
 
 ```bash
-python test_refactored.py
+python -m pytest
 ```
 
-The test will:
-1. Load an SBML model (euromix.sbml)
-2. Convert it to Rust code
-3. Validate the output
-4. Compare with the original implementation
+The tests cover SBML parsing, MathML expression parsing, ODE construction,
+Rust code generation, assignment rule ordering, and integration conversion.
 
 ## Benefits Over Monolithic Design
 

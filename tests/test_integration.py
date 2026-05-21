@@ -96,8 +96,8 @@ class TestIntegration:
                 
                 # Step 3: Verify Rust code contains expected elements
                 assert "pub struct SimulationResult" in rust_code
-                assert "pub struct SimulationParams" in rust_code
-                assert "pub fn run_simulation" in rust_code
+                assert "pub struct SimulationConfig" in rust_code
+                assert "pub fn simulate_experiment" in rust_code
                 assert "A" in rust_code or "B" in rust_code  # Species names
                 assert "k1" in rust_code or "k2" in rust_code  # Parameter names
                 

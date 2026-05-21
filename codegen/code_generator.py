@@ -104,23 +104,26 @@ class RustBlockGenerator:
         params: Dict[str, float],
         compartments: Dict[str, float]
     ) -> str:
-        """Generate code to extract parameters from struct
+        """Generate code to extract parameters from the runtime parameters map.
 
-        Args:
-            params: Dictionary of parameters
-            compartments: Dictionary of compartments
-
-        Returns:
-            Rust code block with parameter extraction
+        Each parameter is looked up by name in ``config.parameters`` (a
+        ``HashMap<String, f64>``) and falls back to the SBML default.
         """
+        def _default(value):
+            return "0.0" if value is None else f"{float(value)}f64"
+
         param_extract = []
 
-        for p in params:
-            param_extract.append(f"    let {p} = sim_params.{p};")
+        for p, value in params.items():
+            param_extract.append(
+                f'    let {p} = config.parameters.get("{p}").copied().unwrap_or({_default(value)});'
+            )
 
-        for c in compartments:
-            if c not in params:  # Avoid duplicates
-                param_extract.append(f"    let {c} = sim_params.{c};")
+        for c, value in compartments.items():
+            if c not in params:
+                param_extract.append(
+                    f'    let {c} = config.parameters.get("{c}").copied().unwrap_or({_default(value)});'
+                )
 
         return "\n".join(param_extract)
 
@@ -256,30 +259,23 @@ class RustBlockGenerator:
         species_map: Dict[str, int],
         initial_amounts: Dict[str, float]
     ) -> str:
-        """Generate init function with species initial values
+        """Generate init function with species initial values.
 
-        Args:
-            species_list: List of species IDs
-            species_map: Dictionary mapping species IDs to indices
-            initial_amounts: Dictionary of species initial amounts from SBML
-
-        Returns:
-            Rust code block for init function
-
-        Example:
-            let init = |_y0: &diffsol::NalgebraVec<f64>, _t: f64, y: &mut diffsol::NalgebraVec<f64>| {
-                y[0] = sim_params.init_QFat.unwrap_or(0.0);
-                y[1] = sim_params.init_QGut.unwrap_or(1.0);
-                ...
-            };
+        Initial values come from the SBML model. Runtime overrides should be
+        expressed as ``set`` events in the simulation config rather than as
+        per-species fields on the parameters map.
         """
         init_code = []
-        init_code.append("    let init = |_y0: &diffsol::NalgebraVec<f64>, _t: f64, y: &mut diffsol::NalgebraVec<f64>| {")
+        init_code.append(
+            "    let init = |_y0: &diffsol::NalgebraVec<f64>, _t: f64, y: &mut diffsol::NalgebraVec<f64>| {"
+        )
 
         for species_id in species_list:
             idx = species_map[species_id]
             default_value = initial_amounts.get(species_id, 0.0)
-            init_code.append(f"        y[{idx}] = sim_params.init_{species_id}.unwrap_or({default_value});")
+            if default_value is None:
+                default_value = 0.0
+            init_code.append(f"        y[{idx}] = {float(default_value)}f64;")
 
         init_code.append("    };\n")
 
@@ -315,6 +311,7 @@ class RustBlockGenerator:
         # get_model_metadata function
         code.append(f"{decorator}pub fn get_model_metadata() -> String {{")
         code.append('    let metadata = serde_json::json!({')
+        code.append(f'        "model_name": "{model_name}",')
         code.append(f'        "model_id": "{model_name}",')
         code.append(f'        "num_species": {len(species_list)},')
         code.append(f'        "num_parameters": {len(params) + len(compartments)},')
@@ -334,7 +331,8 @@ class RustBlockGenerator:
             value_str = 'null' if param_value is None else str(param_value)
             code.append('        {')
             code.append(f'            "id": "{param_id}",')
-            code.append(f'            "default_value": {value_str},')
+            code.append(f'            "name": "{param_id}",')
+            code.append(f'            "value": {value_str},')
             code.append('            "required": true')
             code.append('        },')
 
@@ -343,7 +341,8 @@ class RustBlockGenerator:
             value_str = 'null' if comp_value is None else str(comp_value)
             code.append('        {')
             code.append(f'            "id": "{comp_id}",')
-            code.append(f'            "default_value": {value_str},')
+            code.append(f'            "name": "{comp_id}",')
+            code.append(f'            "value": {value_str},')
             code.append('            "required": true')
             code.append('        },')
 
@@ -360,8 +359,11 @@ class RustBlockGenerator:
 
         for species_id in species_list:
             init_amount = species_initial_amounts.get(species_id, 0.0)
+            if init_amount is None:
+                init_amount = 0.0
             code.append('        {')
             code.append(f'            "id": "{species_id}",')
+            code.append(f'            "name": "{species_id}",')
             code.append(f'            "initial_amount": {init_amount},')
             code.append('            "units": "MilliMOL"')
             code.append('        },')
@@ -387,7 +389,8 @@ class RustBlockGenerator:
             value_str = 'null' if comp_value is None else str(comp_value)
             code.append(f'        "{comp_id}": {value_str},')
 
-        code.append('        "final_time": 24.0')
+        if code[-1].endswith(','):
+            code[-1] = code[-1][:-1]
         code.append('    });')
         code.append('    serde_json::to_string(&defaults).unwrap()')
         code.append('}\n')

@@ -1,0 +1,14 @@
+.git
+.pytest_cache
+.venv
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.env
+.DS_Store
+Thumbs.db
+pkg
+dist
+runner/target
+wasm-test/node_modules
