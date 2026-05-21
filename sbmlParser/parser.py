@@ -8,7 +8,7 @@ Created on Tue Jul  3 12:12:05 2018
 import libsbml
 import re
 import sys
-from sbmlParser import dataclasses
+from . import dataclasses
 
 
 def ParseParameterAssignment(parameterIndex, parameter):

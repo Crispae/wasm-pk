@@ -9,8 +9,8 @@ from sympy.parsing.sympy_parser import (
     standard_transformations,
     implicit_multiplication_application,
 )
-from core.base import Parser
-from parsers.function_inliner import FunctionInliner
+from ..core.base import Parser
+from .function_inliner import FunctionInliner
 
 # Try to import sbmlmath, fallback to formula string parsing if not available
 try:

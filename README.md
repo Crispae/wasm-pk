@@ -39,17 +39,17 @@ sbml_rust_generator/
 
 ```bash
 # Ensure you have the required dependencies
-pip install sympy
+pip install -r requirements.txt
 
 # The package is ready to use in-place
-cd d:\Rust\parsing
+cd wasm-pk
 ```
 
 ## Quick Start
 
 ```python
 from sbml_rust_generator import SbmlToRustConverter
-from sbmlParser.parser import ParseSBMLFile
+from sbml_rust_generator.sbmlParser.parser import ParseSBMLFile
 
 # 1. Parse SBML file
 model_data = ParseSBMLFile("path/to/model.sbml")

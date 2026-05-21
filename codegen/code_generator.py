@@ -3,7 +3,7 @@
 
 from typing import List, Tuple, Dict
 import sympy
-from codegen.rust_printer import RustCodeGenerator
+from .rust_printer import RustCodeGenerator
 
 
 class RustBlockGenerator:
@@ -133,7 +133,7 @@ class RustBlockGenerator:
         Returns:
             Rust code block initializing Vec::new() for each species
         """
-        from utils.validators import IdentifierValidator
+        from ..utils.validators import IdentifierValidator
 
         init_code = []
         for species_id in species_list:
@@ -156,7 +156,7 @@ class RustBlockGenerator:
         Returns:
             Rust code block with push statements
         """
-        from utils.validators import IdentifierValidator
+        from ..utils.validators import IdentifierValidator
 
         pushes = []
         for i, species_id in enumerate(species_list):
@@ -174,7 +174,7 @@ class RustBlockGenerator:
         Returns:
             Rust code block with HashMap insert statements
         """
-        from utils.validators import IdentifierValidator
+        from ..utils.validators import IdentifierValidator
 
         map_inserts = []
         for species_id in species_list:

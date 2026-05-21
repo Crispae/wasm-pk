@@ -1,7 +1,7 @@
 """Tests for function inlining functionality"""
 
 import pytest
-from parsers.function_inliner import FunctionInliner
+from sbml_rust_generator.parsers.function_inliner import FunctionInliner
 
 
 class TestFunctionInliner:

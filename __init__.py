@@ -1,4 +1,3 @@
-# File: sbml_rust_generator/__init__.py
 """
 SBML to Rust Code Generator
 
@@ -31,41 +30,42 @@ Usage:
     ...     f.write(rust_code)
 """
 
-from .facade import SbmlToRustConverter
-from .models import SbmlModel, Species, Parameter, Compartment, Reaction, FunctionDefinition
-from .parsers import SbmlExpressionParser, FunctionInliner
-from .symbolic import OdeSystemBuilder, JacobianBuilder, SymbolicOptimizer
-from .codegen import RustCodeGenerator, CustomRustCodePrinter, RustBlockGenerator
-from .utils import IdentifierValidator
+from sbml_rust_generator import (
+    SbmlToRustConverter,
+    SbmlModel,
+    Species,
+    Parameter,
+    Compartment,
+    Reaction,
+    FunctionDefinition,
+    SbmlExpressionParser,
+    FunctionInliner,
+    OdeSystemBuilder,
+    JacobianBuilder,
+    SymbolicOptimizer,
+    RustCodeGenerator,
+    CustomRustCodePrinter,
+    RustBlockGenerator,
+    IdentifierValidator,
+)
 
-__version__ = '1.0.0'
+__version__ = "1.0.0"
 
 __all__ = [
-    # Main facade
-    'SbmlToRustConverter',
-
-    # Data models
-    'SbmlModel',
-    'Species',
-    'Parameter',
-    'Compartment',
-    'Reaction',
-    'FunctionDefinition',
-
-    # Parsers
-    'SbmlExpressionParser',
-    'FunctionInliner',
-
-    # Symbolic math
-    'OdeSystemBuilder',
-    'JacobianBuilder',
-    'SymbolicOptimizer',
-
-    # Code generation
-    'RustCodeGenerator',
-    'CustomRustCodePrinter',
-    'RustBlockGenerator',
-
-    # Utilities
-    'IdentifierValidator',
+    "SbmlToRustConverter",
+    "SbmlModel",
+    "Species",
+    "Parameter",
+    "Compartment",
+    "Reaction",
+    "FunctionDefinition",
+    "SbmlExpressionParser",
+    "FunctionInliner",
+    "OdeSystemBuilder",
+    "JacobianBuilder",
+    "SymbolicOptimizer",
+    "RustCodeGenerator",
+    "CustomRustCodePrinter",
+    "RustBlockGenerator",
+    "IdentifierValidator",
 ]

@@ -1,8 +1,8 @@
 """Tests for Rust code generation functionality"""
 
 import sympy
-from codegen.code_generator import RustBlockGenerator
-from codegen.rust_printer import RustCodeGenerator, CustomRustCodePrinter
+from sbml_rust_generator.codegen.code_generator import RustBlockGenerator
+from sbml_rust_generator.codegen.rust_printer import RustCodeGenerator, CustomRustCodePrinter
 
 
 class TestRustCodeGenerator:

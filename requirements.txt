@@ -4,6 +4,8 @@
 
 # MathML parsing (recommended for better operator precedence)
 # Install from local submodule
+sympy>=1.12
+python-libsbml>=5.20.0
 sbmlmath>=0.4.1
 
 # Alternative: Install from PyPI (once available)

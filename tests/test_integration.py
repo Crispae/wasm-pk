@@ -6,37 +6,11 @@ import pytest
 import sympy
 import tempfile
 import os
-import sys
-from pathlib import Path
 
-# Add parent directory to path to import modules
-parent_dir = Path(__file__).parent.parent
-sys.path.insert(0, str(parent_dir))
 
 import libsbml
-from sbmlParser.parser import ParseSBMLFile
-
-# Import facade as a package module to handle relative imports
-# We need to treat the parent directory as a package
-import importlib.util
-
-# Create a mock package structure for facade
-facade_path = parent_dir / "facade.py"
-package_name = "sbml_rust_generator"
-
-# Add parent directory as a package
-if str(parent_dir) not in sys.path:
-    sys.path.insert(0, str(parent_dir))
-
-# Import using the package name if it exists, otherwise import directly
-try:
-    # Try importing as a package first
-    import sbml_rust_generator
-    from sbml_rust_generator import SbmlToRustConverter
-except (ImportError, ModuleNotFoundError):
-    # Fallback: import components directly and construct the converter
-    # This is a workaround for the relative import issue
-    pytest.skip("Cannot import SbmlToRustConverter due to package structure")
+from sbml_rust_generator import SbmlToRustConverter
+from sbml_rust_generator.sbmlParser.parser import ParseSBMLFile
 
 
 class TestIntegration:
@@ -52,36 +26,48 @@ class TestIntegration:
         comp = model.createCompartment()
         comp.setId("comp1")
         comp.setSize(1.0)
+        comp.setConstant(True)
         
         # Add species
         species1 = model.createSpecies()
         species1.setId("A")
         species1.setCompartment("comp1")
         species1.setInitialAmount(1.0)
+        species1.setBoundaryCondition(False)
+        species1.setHasOnlySubstanceUnits(False)
+        species1.setConstant(False)
         
         species2 = model.createSpecies()
         species2.setId("B")
         species2.setCompartment("comp1")
         species2.setInitialAmount(0.0)
+        species2.setBoundaryCondition(False)
+        species2.setHasOnlySubstanceUnits(False)
+        species2.setConstant(False)
         
         # Add parameters
         param1 = model.createParameter()
         param1.setId("k1")
         param1.setValue(0.5)
+        param1.setConstant(True)
         
         param2 = model.createParameter()
         param2.setId("k2")
         param2.setValue(0.3)
+        param2.setConstant(True)
         
         # Add reaction: A -> B
         reaction = model.createReaction()
         reaction.setId("R1")
+        reaction.setReversible(False)
         reactant = reaction.createReactant()
         reactant.setSpecies("A")
         reactant.setStoichiometry(1.0)
+        reactant.setConstant(True)
         product = reaction.createProduct()
         product.setSpecies("B")
         product.setStoichiometry(1.0)
+        product.setConstant(True)
         kl = reaction.createKineticLaw()
         math_ast = libsbml.parseL3Formula("k1 * A")
         kl.setMath(math_ast)

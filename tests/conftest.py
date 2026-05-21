@@ -2,17 +2,13 @@
 
 import pytest
 import os
-import sys
 import tempfile
-from pathlib import Path
 
-# Add parent directory to path to import modules
-sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import libsbml
 import sympy
-from sbmlParser.parser import ParseSBMLFile
-from parsers.expression_parser import SbmlExpressionParser
+from sbml_rust_generator.sbmlParser.parser import ParseSBMLFile
+from sbml_rust_generator.parsers.expression_parser import SbmlExpressionParser
 
 
 @pytest.fixture

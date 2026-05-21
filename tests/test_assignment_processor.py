@@ -2,8 +2,8 @@
 
 import pytest
 import sympy
-from symbolic.assignment_processor import AssignmentRuleProcessor
-from parsers.expression_parser import SbmlExpressionParser
+from sbml_rust_generator.symbolic.assignment_processor import AssignmentRuleProcessor
+from sbml_rust_generator.parsers.expression_parser import SbmlExpressionParser
 
 
 class TestAssignmentRuleProcessor:

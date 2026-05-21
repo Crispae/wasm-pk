@@ -2,7 +2,7 @@
 
 import pytest
 import sympy
-from parsers.expression_parser import SbmlExpressionParser
+from sbml_rust_generator.parsers.expression_parser import SbmlExpressionParser
 
 
 class TestSbmlExpressionParser:

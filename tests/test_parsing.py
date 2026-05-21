@@ -4,7 +4,7 @@ import pytest
 import libsbml
 import tempfile
 import os
-from sbmlParser.parser import (
+from sbml_rust_generator.sbmlParser.parser import (
     ParseSBMLFile,
     ParseParameterAssignment,
     ParseSpecies,
@@ -15,7 +15,7 @@ from sbmlParser.parser import (
     ParseEvent,
     ParseInitialAssignment,
 )
-from sbmlParser import dataclasses
+from sbml_rust_generator.sbmlParser import dataclasses
 
 
 class TestParseParameterAssignment:

@@ -10,7 +10,7 @@ This test specifically checks MathML parsing with:
 import pytest
 import sympy
 import libsbml
-from parsers.expression_parser import SbmlExpressionParser
+from sbml_rust_generator.parsers.expression_parser import SbmlExpressionParser
 
 
 class TestMathMLParsingIssues:

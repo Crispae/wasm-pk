@@ -4,7 +4,7 @@
 import re
 import sympy
 from sympy.printing.rust import RustCodePrinter
-from core.base import CodeGenerator
+from ..core.base import CodeGenerator
 
 
 class CustomRustCodePrinter(RustCodePrinter):

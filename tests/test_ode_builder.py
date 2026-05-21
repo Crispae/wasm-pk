@@ -2,8 +2,8 @@
 
 import pytest
 import sympy
-from symbolic.ode_builder import OdeSystemBuilder
-from parsers.expression_parser import SbmlExpressionParser
+from sbml_rust_generator.symbolic.ode_builder import OdeSystemBuilder
+from sbml_rust_generator.parsers.expression_parser import SbmlExpressionParser
 
 
 class TestOdeSystemBuilder:
