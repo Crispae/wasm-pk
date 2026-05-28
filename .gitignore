@@ -23,3 +23,5 @@ runner/target/
 # OS
 .DS_Store
 Thumbs.db
+
+SBMLs/
