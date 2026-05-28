@@ -172,9 +172,12 @@ class RustTemplateManager:
 
         parts.append(components["param_extract"])
         parts.append("\n")
-        parts.append(components.get("assignment_rules", ""))
-        parts.append("\n\n")
+        # Initial assignments MUST emit before assignment rules: SBML
+        # assignment rules frequently consume values that are themselves
+        # computed by an initialAssignment (e.g. CO, VUrineC, VmaxLMet1c).
         parts.append(components.get("initial_assignments", ""))
+        parts.append("\n\n")
+        parts.append(components.get("assignment_rules", ""))
         parts.append("\n\n")
         parts.append(components.get("root_fn", ""))
 
