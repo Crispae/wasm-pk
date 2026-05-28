@@ -99,9 +99,27 @@ class SbmlToRustConverter:
         assignment_rules = self.assignment_processor.process(self.model_data)
         print(f"Found {len(assignment_rules)} assignment rules")
 
+        # 1b. Split assignment rules into static (parameter-only) and dynamic
+        # (transitively species-dependent). Dynamic rules are substituted into
+        # the ODE so that:
+        #   - Species references resolve inside the rhs/jac closures.
+        #   - The Jacobian sees the true species dependency (sympy.diff is exact
+        #     instead of returning 0 for an opaque assignment-rule Symbol).
+        #   - CSE deduplicates shared subexpressions across rate laws.
+        static_assignment_rules, dynamic_subs = self._split_assignment_rules(
+            assignment_rules
+        )
+        print(
+            f"Assignment rules: {len(static_assignment_rules)} static, "
+            f"{len(dynamic_subs)} dynamic (inlined into ODE)"
+        )
+
         # 2. Build ODE system
         print("Building ODE system...")
         ode_system = self.ode_builder.build_ode_system(self.model_data["reactions"])
+
+        if dynamic_subs:
+            ode_system = [expr.xreplace(dynamic_subs) for expr in ode_system]
 
         # 3. Compute Jacobian
         jacobian_elements, jac_indices = self.jacobian_builder.compute_sparse_jacobian(
@@ -113,9 +131,12 @@ class SbmlToRustConverter:
             ode_system, jacobian_elements
         )
 
-        # 5. Generate code blocks
+        # 5. Generate code blocks (only static rules are emitted at outer scope;
+        # dynamic rules are already inlined into the ODE/Jacobian)
         code_blocks = self._generate_code_blocks(
-            replacements, reduced_ode, reduced_jac, jac_indices, assignment_rules, model_name, wasm
+            replacements, reduced_ode, reduced_jac, jac_indices,
+            static_assignment_rules, model_name, wasm,
+            all_assignment_vars={var for var, _ in assignment_rules},
         )
 
         # 6. Assemble final Rust file
@@ -123,8 +144,103 @@ class SbmlToRustConverter:
             model_name, code_blocks, wasm=wasm
         )
 
+    def _merge_outer_assignments(self, static_rules, initial_assignments):
+        """Topologically merge static assignment rules with initial assignments.
+
+        Both classes of "rule" produce a single ``let X = expr;`` line at outer
+        scope, and the SBML spec allows the two to reference each other in
+        either direction (an initial assignment can read the value of an
+        assignment-rule variable and vice versa). The only safe way to emit
+        them is as a single dependency-ordered block.
+
+        Returns a list of ``(variable, sympy_expr)`` tuples in dependency
+        order. Static-rule entries already arrive in topological order from
+        ``AssignmentRuleProcessor``; initial assignments are parsed here and
+        merged into the same graph.
+        """
+        parsed: Dict[str, sympy.Expr] = {var: expr for var, expr in static_rules}
+
+        for ia in initial_assignments.values():
+            variable = ia.get("variable")
+            math_ml = ia.get("math")
+            if not variable or not math_ml:
+                continue
+            if variable in parsed:
+                # Static assignment rule wins — it must hold at all t including
+                # the initial point, so the initial assignment is redundant.
+                continue
+            try:
+                parsed[variable] = self.expression_parser.parse(math_ml)
+            except Exception as exc:
+                print(
+                    f"Warning: failed to parse initial assignment for {variable}: {exc}"
+                )
+
+        if not parsed:
+            return []
+
+        dependencies: Dict[str, set] = {}
+        for var, expr in parsed.items():
+            deps = {str(sym) for sym in expr.free_symbols if str(sym) in parsed and str(sym) != var}
+            dependencies[var] = deps
+
+        in_degree = {var: len(deps) for var, deps in dependencies.items()}
+        queue = [var for var, degree in in_degree.items() if degree == 0]
+        ordered: List[str] = []
+
+        while queue:
+            current = queue.pop(0)
+            ordered.append(current)
+            for var, deps in dependencies.items():
+                if current in deps:
+                    in_degree[var] -= 1
+                    if in_degree[var] == 0:
+                        queue.append(var)
+
+        if len(ordered) != len(parsed):
+            # Cycle detected — fall back to original order so we still emit
+            # something useful and surface a diagnostic.
+            remaining = [v for v in parsed if v not in ordered]
+            print(
+                "Warning: circular dependency between assignment rules and "
+                f"initial assignments: {remaining}; emitting in best-effort order."
+            )
+            ordered.extend(remaining)
+
+        return [(var, parsed[var]) for var in ordered]
+
+    def _split_assignment_rules(self, assignment_rules):
+        """Split assignment rules into static and dynamic groups.
+
+        A rule is *dynamic* if its expression transitively depends on any
+        species symbol. Dynamic rules are returned as a substitution mapping
+        ``{Symbol(var): expanded_expr}`` where each expression has already had
+        previously-seen dynamic rules substituted into it, so a single
+        ``xreplace`` pass on the ODE expressions fully resolves every dynamic
+        reference.
+
+        Static rules are returned in the original topological order and are
+        safe to emit at outer scope (after ``initial_assignments``).
+        """
+        species_symbols = set(self.sym_species.values())
+        static_rules = []
+        dynamic_subs: Dict[sympy.Symbol, sympy.Expr] = {}
+
+        for var, expr in assignment_rules:
+            free = expr.free_symbols
+            depends_on_species = any(sym in species_symbols for sym in free)
+            depends_on_dynamic = any(sym in dynamic_subs for sym in free)
+            if depends_on_species or depends_on_dynamic:
+                expanded = expr.xreplace(dynamic_subs) if dynamic_subs else expr
+                dynamic_subs[sympy.Symbol(var)] = expanded
+            else:
+                static_rules.append((var, expr))
+
+        return static_rules, dynamic_subs
+
     def _generate_code_blocks(
-        self, replacements, reduced_ode, reduced_jac, jac_indices, assignment_rules, model_name, wasm
+        self, replacements, reduced_ode, reduced_jac, jac_indices, assignment_rules, model_name, wasm,
+        all_assignment_vars=None,
     ) -> Dict[str, str]:
         """Generate all code blocks needed for the template
 
@@ -138,13 +254,26 @@ class SbmlToRustConverter:
         Returns:
             Dictionary with all code block components
         """
-        # Get set of assigned variables to exclude from struct
-        assigned_vars = {var for var, _ in assignment_rules}
+        # Exclude every variable that is computed elsewhere from the parameter
+        # struct: dynamic assignment rules are inlined into the ODE, static
+        # rules emit at outer scope, and initial assignments are merged into
+        # the same outer-scope block. ``all_assignment_vars`` is the union of
+        # static + dynamic rule vars so dynamic-rule variables stay filtered
+        # even though only static rules are passed into this method.
+        assigned_vars = all_assignment_vars or {var for var, _ in assignment_rules}
 
-        # Also exclude variables with initial assignments
         initial_assignments = self.model_data.get("initialAssignments", {})
         initial_assigned_vars = {ia.get("variable") for ia in initial_assignments.values() if ia.get("variable")}
         all_assigned_vars = assigned_vars | initial_assigned_vars
+
+        # Merge static assignment rules with initial assignments and
+        # topologically sort the combined set. SBML allows interleaved
+        # dependencies between the two (an initial assignment may use a value
+        # computed by an assignment rule and vice versa), so a single combined
+        # ordering is the only safe way to emit them at outer scope.
+        merged_outer_assignments = self._merge_outer_assignments(
+            assignment_rules, initial_assignments
+        )
 
         # Filter params and compartments to exclude assigned variables
         filtered_params = {
@@ -173,11 +302,9 @@ class SbmlToRustConverter:
                 filtered_params, filtered_compartments
             ),
             "assignment_rules": self.code_generator.generate_assignment_rules(
-                assignment_rules
+                merged_outer_assignments
             ),
-            "initial_assignments": self.code_generator.generate_initial_assignments(
-                initial_assignments, self.expression_parser
-            ),
+            "initial_assignments": "",
             "species_extract": self.code_generator.generate_species_extraction(
                 self.species_map
             ),

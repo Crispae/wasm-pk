@@ -25,6 +25,17 @@ class CustomRustCodePrinter(RustCodePrinter):
         base = self._print(expr.base)
         exp = expr.exp
 
+        # If the base is a pure-numeric expression (no free symbols), Rust
+        # cannot infer a concrete float type for the literal arithmetic and
+        # `.powi(...)` / `.powf(...)` becomes ambiguous (E0689). Fold the
+        # constant into a single typed literal so the method is always called
+        # on a concrete ``f64``.
+        if not expr.base.free_symbols and not expr.base.is_Symbol:
+            try:
+                base = f"({float(expr.base)}_f64)"
+            except (TypeError, ValueError):
+                pass
+
         # Check if base needs parentheses (for Add, Mul, etc.)
         # This ensures correct operator precedence in Rust
         needs_parens = isinstance(expr.base, (sympy.Add, sympy.Mul))
@@ -117,6 +128,8 @@ class CustomRustCodePrinter(RustCodePrinter):
             expr = reduce(operator.mul,
                          (self._cast_to_float(arg) if arg != -1 else arg
                           for arg in expr.args))
+            if not isinstance(expr, sympy.Mul):
+                return self._print(expr)
 
         # Collect terms, wrapping Add expressions in parentheses
         # Use the pre-casting check to determine which args need parens

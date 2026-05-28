@@ -249,7 +249,12 @@ class RustBlockGenerator:
         assignment_code = []
         for variable, expr in assignment_rules:
             rust_expr = self.code_gen.generate_code_with_formatting(expr)
-            assignment_code.append(f"    let {variable} = {rust_expr};")
+            # Explicit ``: f64`` ascription pins the binding's type at the
+            # declaration site. Without it, an RHS such as ``561.0/1000.0``
+            # leaves the binding with Rust's open ``{float}`` type, which then
+            # propagates to every downstream use and breaks method calls like
+            # ``.powi(-1)`` with E0689 (ambiguous numeric type).
+            assignment_code.append(f"    let {variable}: f64 = {rust_expr};")
 
         return "\n".join(assignment_code)
 
