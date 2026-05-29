@@ -4,5 +4,6 @@
 from .ode_builder import OdeSystemBuilder
 from .jacobian_builder import JacobianBuilder
 from .optimizer import SymbolicOptimizer
+from .sensitivity_builder import SensitivityBuilder
 
-__all__ = ['OdeSystemBuilder', 'JacobianBuilder', 'SymbolicOptimizer']
+__all__ = ['OdeSystemBuilder', 'JacobianBuilder', 'SymbolicOptimizer', 'SensitivityBuilder']

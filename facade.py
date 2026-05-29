@@ -2,7 +2,7 @@
 """Main facade class for SBML to Rust conversion"""
 
 import sympy
-from typing import Dict, Any
+from typing import Dict, Any, List
 from .models.sbml_model import SbmlModel
 from .parsers.expression_parser import SbmlExpressionParser
 from .symbolic.ode_builder import OdeSystemBuilder
@@ -84,16 +84,25 @@ class SbmlToRustConverter:
         )
         self.template_manager = RustTemplateManager()
 
-    def convert(self, model_name: str = "sbml_model", wasm: bool = True) -> str:
+    def convert(self, model_name: str = "sbml_model", wasm: bool = True,
+                features: list = None) -> str:
         """Main conversion method
 
         Args:
             model_name: Name for the generated Rust module
-            wasm: If True, generate WASM-compatible code (browser). If False, generate native Rust code.
+            wasm: If True, generate WASM-compatible code (browser).
+                  If False, generate native Rust code.
+            features: Optional list of extra capabilities to generate.
+                Supported values:
+
+                * ``"sensitivity"`` – adds ``simulate_sensitivity()``
+                * ``"reverse_dosimetry"`` – adds ``reverse_dosimetry()``
 
         Returns:
             Complete Rust source code as string
         """
+        features = features or []
+
         # 1. Process assignment rules
         print("Processing assignment rules...")
         assignment_rules = self.assignment_processor.process(self.model_data)
@@ -139,10 +148,41 @@ class SbmlToRustConverter:
             all_assignment_vars={var for var, _ in assignment_rules},
         )
 
-        # 6. Assemble final Rust file
-        return self.template_manager.assemble_rust_file(
+        # 5b. Sensitivity / reverse-dosimetry blocks
+        want_sens = ("sensitivity" in features
+                     or "reverse_dosimetry" in features)
+        if want_sens:
+            sens_blocks = self._generate_sensitivity_blocks(
+                ode_system, assignment_rules, wasm,
+            )
+            code_blocks.update(sens_blocks)
+
+        # 6. Assemble base Rust file (simulate_experiment + metadata)
+        rust_code = self.template_manager.assemble_rust_file(
             model_name, code_blocks, wasm=wasm
         )
+
+        # 6b. Append extra features
+        if want_sens:
+            rust_code = rust_code.replace(
+                "use diffsol::{OdeBuilder, OdeSolverMethod, OdeSolverStopReason, Vector};\n",
+                "use diffsol::{OdeBuilder, OdeSolverMethod, OdeSolverStopReason, Vector};\n"
+                "use diffsol::SensitivitiesOdeSolverMethod;\n",
+            )
+
+        if "sensitivity" in features:
+            rust_code += self.template_manager.render_sensitivity_structs()
+            rust_code += self.template_manager.render_sensitivity_function(
+                code_blocks, wasm
+            )
+
+        if "reverse_dosimetry" in features:
+            rust_code += self.template_manager.render_reverse_dosimetry_structs()
+            rust_code += self.template_manager.render_reverse_dosimetry_function(
+                code_blocks, wasm
+            )
+
+        return rust_code
 
     def _merge_outer_assignments(self, static_rules, initial_assignments):
         """Topologically merge static assignment rules with initial assignments.
@@ -166,8 +206,6 @@ class SbmlToRustConverter:
             if not variable or not math_ml:
                 continue
             if variable in parsed:
-                # Static assignment rule wins — it must hold at all t including
-                # the initial point, so the initial assignment is redundant.
                 continue
             try:
                 parsed[variable] = self.expression_parser.parse(math_ml)
@@ -198,8 +236,6 @@ class SbmlToRustConverter:
                         queue.append(var)
 
         if len(ordered) != len(parsed):
-            # Cycle detected — fall back to original order so we still emit
-            # something useful and surface a diagnostic.
             remaining = [v for v in parsed if v not in ordered]
             print(
                 "Warning: circular dependency between assignment rules and "
@@ -210,18 +246,7 @@ class SbmlToRustConverter:
         return [(var, parsed[var]) for var in ordered]
 
     def _split_assignment_rules(self, assignment_rules):
-        """Split assignment rules into static and dynamic groups.
-
-        A rule is *dynamic* if its expression transitively depends on any
-        species symbol. Dynamic rules are returned as a substitution mapping
-        ``{Symbol(var): expanded_expr}`` where each expression has already had
-        previously-seen dynamic rules substituted into it, so a single
-        ``xreplace`` pass on the ODE expressions fully resolves every dynamic
-        reference.
-
-        Static rules are returned in the original topological order and are
-        safe to emit at outer scope (after ``initial_assignments``).
-        """
+        """Split assignment rules into static and dynamic groups."""
         species_symbols = set(self.sym_species.values())
         static_rules = []
         dynamic_subs: Dict[sympy.Symbol, sympy.Expr] = {}
@@ -238,44 +263,146 @@ class SbmlToRustConverter:
 
         return static_rules, dynamic_subs
 
+    def _generate_sensitivity_blocks(
+        self, ode_system, assignment_rules, wasm,
+    ) -> Dict[str, str]:
+        """Build the code blocks needed by sensitivity / reverse-dosimetry.
+
+        The sensitivity closures require parameters to flow through diffsol's
+        ``p`` vector (not captured from outer scope). This method:
+
+        1. Inlines *all* assignment rules into the ODE so expressions depend
+           only on species and raw parameters.
+        2. Computes df/dp symbolically.
+        3. Generates Rust closure bodies that read parameters from ``p[i]``.
+        """
+        from .symbolic.sensitivity_builder import SensitivityBuilder
+
+        # Determine parameter order (filtered params + compartments)
+        initial_assignments = self.model_data.get("initialAssignments", {})
+        assigned_vars = {var for var, _ in assignment_rules}
+        initial_assigned_vars = {
+            ia.get("variable") for ia in initial_assignments.values()
+            if ia.get("variable")
+        }
+        all_assigned_vars = assigned_vars | initial_assigned_vars
+
+        filtered_params = {
+            k: v for k, v in self.params_map.items()
+            if k not in all_assigned_vars
+        }
+        filtered_compartments = {
+            k: v for k, v in self.compartments_map.items()
+            if k not in all_assigned_vars
+        }
+
+        param_order = list(filtered_params.keys()) + [
+            c for c in filtered_compartments if c not in filtered_params
+        ]
+        param_defaults = {**filtered_params, **filtered_compartments}
+
+        # Parse initial assignments so they can be inlined alongside rules
+        ia_parsed = []
+        for ia in initial_assignments.values():
+            variable = ia.get("variable")
+            math_ml = ia.get("math")
+            if not variable or not math_ml:
+                continue
+            try:
+                ia_parsed.append(
+                    (variable, self.expression_parser.parse(math_ml))
+                )
+            except Exception:
+                pass
+
+        # Inline ALL assignment rules AND initial assignments into ODE
+        all_rules = list(assignment_rules) + ia_parsed
+        sens_ode = SensitivityBuilder.inline_assignment_rules(
+            ode_system, all_rules
+        )
+
+        # Compute df/dp
+        print("Computing parameter sensitivities...")
+        sens_builder = SensitivityBuilder(
+            self.sym_species, self.species_list, param_order
+        )
+        sens_elements, sens_indices = (
+            sens_builder.compute_parameter_sensitivities(sens_ode)
+        )
+
+        # Re-compute Jacobian on the fully-inlined ODE
+        sens_jac_elements, sens_jac_indices = (
+            self.jacobian_builder.compute_sparse_jacobian(sens_ode)
+        )
+
+        # CSE the sensitivity + ODE + Jacobian together
+        all_exprs = list(sens_ode) + list(sens_jac_elements) + list(sens_elements)
+        sens_replacements, reduced_all = self.optimizer.optimize(all_exprs)
+
+        n_ode = len(sens_ode)
+        n_jac = len(sens_jac_elements)
+        reduced_sens_ode = reduced_all[:n_ode]
+        reduced_sens_jac = reduced_all[n_ode:n_ode + n_jac]
+        reduced_sens_mat = reduced_all[n_ode + n_jac:]
+
+        # Generate code blocks
+        species_initial_amounts = {
+            s_id: species.initial_amount
+            for s_id, species in self.model.species.items()
+        }
+
+        blocks: Dict[str, str] = {}
+        blocks["sens_param_order"] = param_order
+        blocks["sens_species_list"] = self.species_list
+
+        blocks["sens_p_build"] = self.code_generator.generate_p_vector_extraction(
+            param_order, param_defaults
+        )
+        blocks["sens_p_extract"] = (
+            self.code_generator.generate_p_extract_inside_closure(param_order)
+        )
+        blocks["sens_species_extract"] = (
+            self.code_generator.generate_species_extraction(self.species_map)
+        )
+        blocks["sens_temp_vars"] = self.code_generator.generate_temp_vars(
+            sens_replacements
+        )
+        blocks["sens_rhs_block"] = self.code_generator.generate_derivatives(
+            reduced_sens_ode
+        )
+        blocks["sens_jac_block"] = self.code_generator.generate_jacobian(
+            reduced_sens_jac, sens_jac_indices
+        )
+        blocks["sens_closure_body"] = (
+            self.code_generator.generate_sensitivity_closure(
+                reduced_sens_mat, sens_indices, [], len(self.species_list)
+            )
+        )
+
+        # Init function (reads initial amounts; does NOT depend on p)
+        blocks["sens_init_block"] = self.code_generator.generate_init_function(
+            self.species_list, self.species_map, species_initial_amounts
+        ).replace("let init =", "let init_fn =")
+
+        blocks["sens_assignment_rules"] = ""
+
+        return blocks
+
     def _generate_code_blocks(
         self, replacements, reduced_ode, reduced_jac, jac_indices, assignment_rules, model_name, wasm,
         all_assignment_vars=None,
     ) -> Dict[str, str]:
-        """Generate all code blocks needed for the template
-
-        Args:
-            replacements: CSE replacements
-            reduced_ode: Reduced ODE expressions
-            reduced_jac: Reduced Jacobian expressions
-            jac_indices: Jacobian sparsity indices
-            assignment_rules: List of (variable, expression) tuples for assignment rules
-
-        Returns:
-            Dictionary with all code block components
-        """
-        # Exclude every variable that is computed elsewhere from the parameter
-        # struct: dynamic assignment rules are inlined into the ODE, static
-        # rules emit at outer scope, and initial assignments are merged into
-        # the same outer-scope block. ``all_assignment_vars`` is the union of
-        # static + dynamic rule vars so dynamic-rule variables stay filtered
-        # even though only static rules are passed into this method.
+        """Generate all code blocks needed for the template"""
         assigned_vars = all_assignment_vars or {var for var, _ in assignment_rules}
 
         initial_assignments = self.model_data.get("initialAssignments", {})
         initial_assigned_vars = {ia.get("variable") for ia in initial_assignments.values() if ia.get("variable")}
         all_assigned_vars = assigned_vars | initial_assigned_vars
 
-        # Merge static assignment rules with initial assignments and
-        # topologically sort the combined set. SBML allows interleaved
-        # dependencies between the two (an initial assignment may use a value
-        # computed by an assignment rule and vice versa), so a single combined
-        # ordering is the only safe way to emit them at outer scope.
         merged_outer_assignments = self._merge_outer_assignments(
             assignment_rules, initial_assignments
         )
 
-        # Filter params and compartments to exclude assigned variables
         filtered_params = {
             k: v for k, v in self.params_map.items() if k not in all_assigned_vars
         }
@@ -283,18 +410,15 @@ class SbmlToRustConverter:
             k: v for k, v in self.compartments_map.items() if k not in all_assigned_vars
         }
 
-        # Extract species initial amounts from model
         species_initial_amounts = {
             s_id: species.initial_amount
             for s_id, species in self.model.species.items()
         }
 
-        # Generate struct fields (with initial amount options)
         species_fields, param_fields = self.template_manager.generate_struct_fields(
             self.species_list, filtered_params, filtered_compartments, species_initial_amounts
         )
 
-        # Generate code blocks
         code_blocks = {
             "species_fields": species_fields,
             "param_fields": param_fields,
@@ -329,11 +453,10 @@ class SbmlToRustConverter:
                 self.species_list
             ),
             "n_species": len(self.species_list),
-            "gut_idx": self.species_map.get("QGut", 5),  # Default to 5 if not found
+            "gut_idx": self.species_map.get("QGut", 5),
             "species_index_map": dict(self.species_map),
         }
 
-        # Add metadata functions for UI/tools
         code_blocks["metadata_functions"] = self.code_generator.generate_metadata_functions(
             model_name,
             self.species_list,
@@ -343,7 +466,6 @@ class SbmlToRustConverter:
             wasm
         )
 
-        # Add event handling if events exist
         events = self.model_data.get("events", {})
         if events:
             print(f"Generating event handling for {len(events)} events...")
@@ -355,11 +477,7 @@ class SbmlToRustConverter:
         return code_blocks
 
     def get_model_info(self) -> Dict[str, Any]:
-        """Get information about the loaded model
-
-        Returns:
-            Dictionary with model statistics
-        """
+        """Get information about the loaded model"""
         return {
             "num_species": len(self.model.species),
             "num_parameters": len(self.model.parameters),
@@ -370,9 +488,5 @@ class SbmlToRustConverter:
         }
 
     def validate_model(self) -> bool:
-        """Validate the model
-
-        Returns:
-            True if model is valid
-        """
+        """Validate the model"""
         return self.model.validate()

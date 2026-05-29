@@ -470,6 +470,569 @@ class RustTemplateManager:
             "}\n\n"
         )
 
+    # ------------------------------------------------------------------
+    # Sensitivity Analysis
+    # ------------------------------------------------------------------
+
+    def render_sensitivity_structs(self) -> str:
+        """Render config/result structs for ``simulate_sensitivity``."""
+        return (
+            "#[derive(Deserialize)]\n"
+            "pub struct SensitivityConfig {\n"
+            "    pub start_time: f64,\n"
+            "    pub end_time: f64,\n"
+            "    pub num_points: usize,\n"
+            "    #[serde(default)]\n"
+            "    pub parameters: HashMap<String, f64>,\n"
+            "}\n\n"
+            "#[derive(Serialize)]\n"
+            "pub struct SensitivityResult {\n"
+            "    pub time: Vec<f64>,\n"
+            "    pub species: HashMap<String, Vec<f64>>,\n"
+            "    pub sensitivities: HashMap<String, HashMap<String, Vec<f64>>>,\n"
+            "    #[serde(skip_serializing_if = \"Option::is_none\")]\n"
+            "    pub error: Option<String>,\n"
+            "}\n\n"
+            "fn sensitivity_error(message: &str) -> String {\n"
+            "    let result = SensitivityResult {\n"
+            "        time: Vec::new(),\n"
+            "        species: HashMap::new(),\n"
+            "        sensitivities: HashMap::new(),\n"
+            "        error: Some(message.to_string()),\n"
+            "    };\n"
+            "    serde_json::to_string(&result).unwrap()\n"
+            "}\n\n"
+        )
+
+    def render_sensitivity_function(
+        self,
+        components: Dict[str, str],
+        wasm: bool,
+    ) -> str:
+        """Render the ``simulate_sensitivity`` WASM/native export.
+
+        Uses diffsol's ``rhs_sens_implicit`` + ``init_sens`` and
+        ``SensitivitiesOdeSolverMethod::solve_dense_sensitivities``.
+        """
+        parts: List[str] = []
+        n_species = components["n_species"]
+        param_order = components["sens_param_order"]
+        n_params = len(param_order)
+        species_list = components["sens_species_list"]
+
+        if wasm:
+            parts.append("#[wasm_bindgen]\n")
+        parts.append("pub fn simulate_sensitivity(config_json: &str) -> String {\n")
+
+        # Parse config
+        parts.append(
+            "    let config: SensitivityConfig = match serde_json::from_str(config_json) {\n"
+            "        Ok(c) => c,\n"
+            "        Err(e) => {\n"
+            '            return sensitivity_error(&format!("Error parsing config: {}", e));\n'
+            "        }\n"
+            "    };\n\n"
+        )
+
+        parts.append("    if config.num_points < 2 {\n")
+        parts.append('        return sensitivity_error("num_points must be >= 2");\n')
+        parts.append("    }\n")
+        parts.append("    if !(config.end_time > config.start_time) {\n")
+        parts.append('        return sensitivity_error("end_time must be greater than start_time");\n')
+        parts.append("    }\n\n")
+
+        # Build p vector
+        parts.append(components["sens_p_build"])
+        parts.append("\n\n")
+
+        # RHS closure (using p)
+        parts.append("    // RHS closure (parameters from p vector)\n")
+        parts.append(
+            "    let rhs = |y: &diffsol::NalgebraVec<f64>, p: &diffsol::NalgebraVec<f64>, "
+            "t: f64, dy: &mut diffsol::NalgebraVec<f64>| {\n"
+        )
+        parts.append(components["sens_p_extract"])
+        parts.append("\n")
+        parts.append(components["sens_species_extract"])
+        parts.append("\n")
+        parts.append(components.get("sens_assignment_rules", ""))
+        parts.append("\n")
+        parts.append(components["sens_temp_vars"])
+        parts.append("\n")
+        parts.append(components["sens_rhs_block"])
+        parts.append("\n    };\n\n")
+
+        # Jacobian closure (using p)
+        parts.append("    // Jacobian closure (parameters from p vector)\n")
+        parts.append(
+            "    let jac = |y: &diffsol::NalgebraVec<f64>, p: &diffsol::NalgebraVec<f64>, "
+            "t: f64, v: &diffsol::NalgebraVec<f64>, jv: &mut diffsol::NalgebraVec<f64>| {\n"
+        )
+        parts.append("        for i in 0..jv.len() { jv[i] = 0.0; }\n")
+        parts.append(components["sens_p_extract"])
+        parts.append("\n")
+        parts.append(components["sens_species_extract"])
+        parts.append("\n")
+        parts.append(components.get("sens_assignment_rules", ""))
+        parts.append("\n")
+        parts.append(components["sens_temp_vars"])
+        parts.append("\n")
+        parts.append(components["sens_jac_block"])
+        parts.append("\n    };\n\n")
+
+        # Sensitivity closure (∂f/∂p)·v
+        parts.append("    // Sensitivity closure: (df/dp) * v\n")
+        parts.append(
+            "    let rhs_sens = |y: &diffsol::NalgebraVec<f64>, p: &diffsol::NalgebraVec<f64>, "
+            "t: f64, v: &diffsol::NalgebraVec<f64>, sv: &mut diffsol::NalgebraVec<f64>| {\n"
+        )
+        parts.append(components["sens_p_extract"])
+        parts.append("\n")
+        parts.append(components["sens_species_extract"])
+        parts.append("\n")
+        parts.append(components.get("sens_assignment_rules", ""))
+        parts.append("\n")
+        parts.append(components["sens_temp_vars"])
+        parts.append("\n")
+        parts.append(components["sens_closure_body"])
+        parts.append("\n    };\n\n")
+
+        # Init closure
+        parts.append(components.get("sens_init_block", ""))
+        parts.append("\n\n")
+
+        # Init sensitivity (dy0/dp usually zero for PBPK)
+        parts.append(
+            "    let init_sens_fn = |_p: &diffsol::NalgebraVec<f64>, "
+            "_t: f64, _v: &diffsol::NalgebraVec<f64>, "
+            "y: &mut diffsol::NalgebraVec<f64>| {\n"
+        )
+        parts.append(f"        for i in 0..{n_species} {{ y[i] = 0.0; }}\n")
+        parts.append("    };\n\n")
+
+        # Build ODE problem with sensitivity
+        parts.append(
+            "    let problem = OdeBuilder::<M>::new()\n"
+            "        .t0(config.start_time)\n"
+            f"        .p(p_values.clone())\n"
+            "        .rhs_sens_implicit(rhs, jac, rhs_sens)\n"
+            f"        .init_sens(init_fn, init_sens_fn, {n_species})\n"
+            "        .build()\n"
+            "        .unwrap();\n\n"
+        )
+
+        # Solve
+        parts.append("    let mut solver = problem.bdf_sens::<LS>().unwrap();\n")
+        parts.append("    let dt = (config.end_time - config.start_time) / (config.num_points as f64 - 1.0);\n")
+        parts.append("    let t_eval: Vec<f64> = (0..config.num_points).map(|i| {\n")
+        parts.append("        if i + 1 == config.num_points { config.end_time }\n")
+        parts.append("        else { config.start_time + (i as f64) * dt }\n")
+        parts.append("    }).collect();\n\n")
+
+        parts.append(
+            "    let (sol_matrix, sens_matrices) = match solver.solve_dense_sensitivities(&t_eval) {\n"
+            "        Ok(r) => r,\n"
+            "        Err(e) => {\n"
+            '            return sensitivity_error(&format!("Solver error: {:?}", e));\n'
+            "        }\n"
+            "    };\n\n"
+        )
+
+        # Extract results
+        parts.append("    // Extract time series\n")
+        parts.append("    let time = t_eval.clone();\n")
+        parts.append("    let n_times = time.len();\n\n")
+
+        parts.append("    // Extract species concentrations\n")
+        parts.append("    let mut species: HashMap<String, Vec<f64>> = HashMap::new();\n")
+        for idx, s_id in enumerate(species_list):
+            parts.append(f'    {{\n')
+            parts.append(f'        let mut vals = Vec::with_capacity(n_times);\n')
+            parts.append(f'        for t_idx in 0..n_times {{ vals.push(sol_matrix[({idx}, t_idx)]); }}\n')
+            parts.append(f'        species.insert("{s_id}".to_string(), vals);\n')
+            parts.append(f'    }}\n')
+        parts.append("\n")
+
+        # Extract sensitivities
+        parts.append("    // Extract sensitivities: param_name -> species_name -> [values]\n")
+        parts.append("    let mut sensitivities: HashMap<String, HashMap<String, Vec<f64>>> = HashMap::new();\n")
+
+        param_names_rust = ", ".join(f'"{p}"' for p in param_order)
+        parts.append(f"    let param_names: Vec<&str> = vec![{param_names_rust}];\n")
+
+        species_names_rust = ", ".join(f'"{s}"' for s in species_list)
+        parts.append(f"    let species_names: Vec<&str> = vec![{species_names_rust}];\n\n")
+
+        parts.append("    for (p_idx, p_name) in param_names.iter().enumerate() {\n")
+        parts.append("        let mut species_sens: HashMap<String, Vec<f64>> = HashMap::new();\n")
+        parts.append("        let sens_mat = &sens_matrices[p_idx];\n")
+        parts.append("        for (s_idx, s_name) in species_names.iter().enumerate() {\n")
+        parts.append("            let mut vals = Vec::with_capacity(n_times);\n")
+        parts.append("            for t_idx in 0..n_times { vals.push(sens_mat[(s_idx, t_idx)]); }\n")
+        parts.append("            species_sens.insert(s_name.to_string(), vals);\n")
+        parts.append("        }\n")
+        parts.append("        sensitivities.insert(p_name.to_string(), species_sens);\n")
+        parts.append("    }\n\n")
+
+        parts.append(
+            "    let result = SensitivityResult {\n"
+            "        time,\n"
+            "        species,\n"
+            "        sensitivities,\n"
+            "        error: None,\n"
+            "    };\n"
+            "    serde_json::to_string(&result).unwrap()\n"
+            "}\n\n"
+        )
+        return "".join(parts)
+
+    # ------------------------------------------------------------------
+    # Reverse Dosimetry
+    # ------------------------------------------------------------------
+
+    def render_reverse_dosimetry_structs(self) -> str:
+        """Render config/result structs for ``reverse_dosimetry``."""
+        return (
+            "#[derive(Deserialize)]\n"
+            "pub struct ObservedDataPoint {\n"
+            "    pub time: f64,\n"
+            "    pub species: String,\n"
+            "    pub value: f64,\n"
+            "}\n\n"
+            "#[derive(Deserialize)]\n"
+            "pub struct ReverseDosimetryConfig {\n"
+            "    pub start_time: f64,\n"
+            "    pub end_time: f64,\n"
+            "    pub num_points: usize,\n"
+            "    #[serde(default)]\n"
+            "    pub parameters: HashMap<String, f64>,\n"
+            "    pub observed_data: Vec<ObservedDataPoint>,\n"
+            "    pub dose_parameters: Vec<String>,\n"
+            "    #[serde(default = \"default_max_iterations\")]\n"
+            "    pub max_iterations: usize,\n"
+            "    #[serde(default = \"default_tolerance\")]\n"
+            "    pub tolerance: f64,\n"
+            "    #[serde(default = \"default_learning_rate\")]\n"
+            "    pub learning_rate: f64,\n"
+            "}\n\n"
+            "fn default_max_iterations() -> usize { 100 }\n"
+            "fn default_tolerance() -> f64 { 1e-6 }\n"
+            "fn default_learning_rate() -> f64 { 0.01 }\n\n"
+            "#[derive(Serialize)]\n"
+            "pub struct ReverseDosimetryResult {\n"
+            "    pub optimal_parameters: HashMap<String, f64>,\n"
+            "    pub time: Vec<f64>,\n"
+            "    pub fitted_species: HashMap<String, Vec<f64>>,\n"
+            "    pub residual: f64,\n"
+            "    pub iterations: usize,\n"
+            "    pub converged: bool,\n"
+            "    #[serde(skip_serializing_if = \"Option::is_none\")]\n"
+            "    pub error: Option<String>,\n"
+            "}\n\n"
+            "fn reverse_dosimetry_error(message: &str) -> String {\n"
+            "    let result = ReverseDosimetryResult {\n"
+            "        optimal_parameters: HashMap::new(),\n"
+            "        time: Vec::new(),\n"
+            "        fitted_species: HashMap::new(),\n"
+            "        residual: f64::INFINITY,\n"
+            "        iterations: 0,\n"
+            "        converged: false,\n"
+            "        error: Some(message.to_string()),\n"
+            "    };\n"
+            "    serde_json::to_string(&result).unwrap()\n"
+            "}\n\n"
+        )
+
+    def render_reverse_dosimetry_function(
+        self,
+        components: Dict[str, str],
+        wasm: bool,
+    ) -> str:
+        """Render the ``reverse_dosimetry`` WASM/native export.
+
+        Uses forward sensitivity to compute gradients, then gradient descent
+        to optimise dose parameters toward observed data.
+        """
+        parts: List[str] = []
+        n_species = components["n_species"]
+        param_order = components["sens_param_order"]
+        n_params = len(param_order)
+        species_list = components["sens_species_list"]
+
+        if wasm:
+            parts.append("#[wasm_bindgen]\n")
+        parts.append("pub fn reverse_dosimetry(config_json: &str) -> String {\n")
+
+        # Parse config
+        parts.append(
+            "    let config: ReverseDosimetryConfig = match serde_json::from_str(config_json) {\n"
+            "        Ok(c) => c,\n"
+            "        Err(e) => {\n"
+            '            return reverse_dosimetry_error(&format!("Error parsing config: {}", e));\n'
+            "        }\n"
+            "    };\n\n"
+        )
+
+        parts.append("    if config.num_points < 2 {\n")
+        parts.append('        return reverse_dosimetry_error("num_points must be >= 2");\n')
+        parts.append("    }\n")
+        parts.append("    if config.observed_data.is_empty() {\n")
+        parts.append('        return reverse_dosimetry_error("observed_data must not be empty");\n')
+        parts.append("    }\n")
+        parts.append("    if config.dose_parameters.is_empty() {\n")
+        parts.append('        return reverse_dosimetry_error("dose_parameters must not be empty");\n')
+        parts.append("    }\n\n")
+
+        # Build param name list and species index map
+        param_names_rust = ", ".join(f'"{p}".to_string()' for p in param_order)
+        parts.append(f"    let param_names: Vec<String> = vec![{param_names_rust}];\n")
+
+        species_index_entries = ", ".join(
+            f'("{s}", {i}usize)' for i, s in enumerate(species_list)
+        )
+        parts.append(f"    let species_index: HashMap<&str, usize> = HashMap::from([{species_index_entries}]);\n\n")
+
+        # Identify dose parameter indices
+        parts.append("    let dose_indices: Vec<usize> = config.dose_parameters.iter()\n")
+        parts.append("        .filter_map(|dp| param_names.iter().position(|pn| pn == dp))\n")
+        parts.append("        .collect();\n")
+        parts.append("    if dose_indices.is_empty() {\n")
+        parts.append(
+            '        return reverse_dosimetry_error("None of the specified dose_parameters match model parameters");\n'
+        )
+        parts.append("    }\n\n")
+
+        # Build initial p vector
+        parts.append(components["sens_p_build"])
+        parts.append("\n")
+        parts.append("    let mut current_p = p_values;\n\n")
+
+        # Time evaluation points
+        parts.append("    let dt = (config.end_time - config.start_time) / (config.num_points as f64 - 1.0);\n")
+        parts.append("    let t_eval: Vec<f64> = (0..config.num_points).map(|i| {\n")
+        parts.append("        if i + 1 == config.num_points { config.end_time }\n")
+        parts.append("        else { config.start_time + (i as f64) * dt }\n")
+        parts.append("    }).collect();\n\n")
+
+        # Optimization loop using forward sensitivity
+        parts.append("    let mut best_residual = f64::INFINITY;\n")
+        parts.append("    let mut converged = false;\n")
+        parts.append("    let mut iteration = 0usize;\n\n")
+
+        parts.append("    for iter in 0..config.max_iterations {\n")
+        parts.append("        iteration = iter + 1;\n\n")
+
+        # Build closures inline (same as sensitivity but captures current_p)
+        parts.append("        let cp = current_p.clone();\n")
+
+        # RHS closure
+        parts.append(
+            "        let rhs = |y: &diffsol::NalgebraVec<f64>, p: &diffsol::NalgebraVec<f64>, "
+            "t: f64, dy: &mut diffsol::NalgebraVec<f64>| {\n"
+        )
+        parts.append(self._reindent(components["sens_p_extract"], 12))
+        parts.append("\n")
+        parts.append(self._reindent(components["sens_species_extract"], 12))
+        parts.append("\n")
+        if components.get("sens_assignment_rules", "").strip():
+            parts.append(self._reindent(components["sens_assignment_rules"], 12))
+            parts.append("\n")
+        parts.append(self._reindent(components["sens_temp_vars"], 12))
+        parts.append("\n")
+        parts.append(self._reindent(components["sens_rhs_block"], 12))
+        parts.append("\n        };\n\n")
+
+        # Jacobian closure
+        parts.append(
+            "        let jac = |y: &diffsol::NalgebraVec<f64>, p: &diffsol::NalgebraVec<f64>, "
+            "t: f64, v: &diffsol::NalgebraVec<f64>, jv: &mut diffsol::NalgebraVec<f64>| {\n"
+        )
+        parts.append("            for i in 0..jv.len() { jv[i] = 0.0; }\n")
+        parts.append(self._reindent(components["sens_p_extract"], 12))
+        parts.append("\n")
+        parts.append(self._reindent(components["sens_species_extract"], 12))
+        parts.append("\n")
+        if components.get("sens_assignment_rules", "").strip():
+            parts.append(self._reindent(components["sens_assignment_rules"], 12))
+            parts.append("\n")
+        parts.append(self._reindent(components["sens_temp_vars"], 12))
+        parts.append("\n")
+        parts.append(self._reindent(components["sens_jac_block"], 12))
+        parts.append("\n        };\n\n")
+
+        # Sensitivity closure
+        parts.append(
+            "        let rhs_sens = |y: &diffsol::NalgebraVec<f64>, p: &diffsol::NalgebraVec<f64>, "
+            "t: f64, v: &diffsol::NalgebraVec<f64>, sv: &mut diffsol::NalgebraVec<f64>| {\n"
+        )
+        parts.append(self._reindent(components["sens_p_extract"], 12))
+        parts.append("\n")
+        parts.append(self._reindent(components["sens_species_extract"], 12))
+        parts.append("\n")
+        if components.get("sens_assignment_rules", "").strip():
+            parts.append(self._reindent(components["sens_assignment_rules"], 12))
+            parts.append("\n")
+        parts.append(self._reindent(components["sens_temp_vars"], 12))
+        parts.append("\n")
+        parts.append(self._reindent(components["sens_closure_body"], 12))
+        parts.append("\n        };\n\n")
+
+        # Init closures
+        parts.append(self._reindent(components.get("sens_init_block", ""), 8))
+        parts.append("\n")
+        parts.append(
+            "        let init_sens_fn = |_p: &diffsol::NalgebraVec<f64>, "
+            "_t: f64, _v: &diffsol::NalgebraVec<f64>, "
+            "y: &mut diffsol::NalgebraVec<f64>| {\n"
+        )
+        parts.append(f"            for i in 0..{n_species} {{ y[i] = 0.0; }}\n")
+        parts.append("        };\n\n")
+
+        # Build and solve
+        parts.append(
+            "        let problem = OdeBuilder::<M>::new()\n"
+            "            .t0(config.start_time)\n"
+            "            .p(cp)\n"
+            "            .rhs_sens_implicit(rhs, jac, rhs_sens)\n"
+            f"            .init_sens(init_fn, init_sens_fn, {n_species})\n"
+            "            .build()\n"
+            "            .unwrap();\n\n"
+        )
+
+        parts.append("        let mut solver = problem.bdf_sens::<LS>().unwrap();\n")
+        parts.append(
+            "        let (sol_matrix, sens_matrices) = match solver.solve_dense_sensitivities(&t_eval) {\n"
+            "            Ok(r) => r,\n"
+            "            Err(e) => {\n"
+            '                return reverse_dosimetry_error(&format!("Solver error at iter {}: {:?}", iter, e));\n'
+            "            }\n"
+            "        };\n\n"
+        )
+
+        # Compute loss and gradient
+        parts.append("        // Compute sum-of-squares loss and gradient\n")
+        parts.append(f"        let mut gradient = vec![0.0f64; {n_params}];\n")
+        parts.append("        let mut loss = 0.0f64;\n\n")
+
+        parts.append("        for obs in &config.observed_data {\n")
+        parts.append("            let s_idx = match species_index.get(obs.species.as_str()) {\n")
+        parts.append("                Some(idx) => *idx,\n")
+        parts.append("                None => continue,\n")
+        parts.append("            };\n")
+        parts.append("            // Find nearest time index\n")
+        parts.append("            let t_idx = t_eval.iter().enumerate()\n")
+        parts.append("                .min_by(|(_, a), (_, b)| ((**a - obs.time).abs()).partial_cmp(&((**b - obs.time).abs())).unwrap())\n")
+        parts.append("                .map(|(i, _)| i).unwrap_or(0);\n\n")
+        parts.append("            let predicted = sol_matrix[(s_idx, t_idx)];\n")
+        parts.append("            let residual = predicted - obs.value;\n")
+        parts.append("            loss += residual * residual;\n\n")
+        parts.append("            // Accumulate gradient for dose parameters\n")
+        parts.append("            for &p_idx in &dose_indices {\n")
+        parts.append("                let dy_dp = sens_matrices[p_idx][(s_idx, t_idx)];\n")
+        parts.append("                gradient[p_idx] += 2.0 * residual * dy_dp;\n")
+        parts.append("            }\n")
+        parts.append("        }\n\n")
+
+        # Check convergence
+        parts.append("        if loss < config.tolerance {\n")
+        parts.append("            best_residual = loss;\n")
+        parts.append("            converged = true;\n")
+        parts.append("            break;\n")
+        parts.append("        }\n\n")
+
+        # Update dose parameters (gradient descent)
+        parts.append("        best_residual = loss;\n")
+        parts.append("        for &p_idx in &dose_indices {\n")
+        parts.append("            current_p[p_idx] -= config.learning_rate * gradient[p_idx];\n")
+        parts.append("            if current_p[p_idx] < 0.0 { current_p[p_idx] = 0.0; }\n")
+        parts.append("        }\n")
+        parts.append("    }\n\n")
+
+        # Final simulation with optimised parameters
+        parts.append("    // Build final result\n")
+        parts.append("    let mut optimal_parameters: HashMap<String, f64> = HashMap::new();\n")
+        parts.append("    for &p_idx in &dose_indices {\n")
+        parts.append("        optimal_parameters.insert(param_names[p_idx].clone(), current_p[p_idx]);\n")
+        parts.append("    }\n\n")
+
+        # Run one final forward simulation
+        parts.append("    // Final forward simulation with optimal parameters\n")
+        parts.append("    let cp_final = current_p.clone();\n")
+        parts.append(
+            "    let rhs_final = |y: &diffsol::NalgebraVec<f64>, p: &diffsol::NalgebraVec<f64>, "
+            "t: f64, dy: &mut diffsol::NalgebraVec<f64>| {\n"
+        )
+        parts.append(self._reindent(components["sens_p_extract"], 8))
+        parts.append("\n")
+        parts.append(self._reindent(components["sens_species_extract"], 8))
+        parts.append("\n")
+        if components.get("sens_assignment_rules", "").strip():
+            parts.append(self._reindent(components["sens_assignment_rules"], 8))
+            parts.append("\n")
+        parts.append(self._reindent(components["sens_temp_vars"], 8))
+        parts.append("\n")
+        parts.append(self._reindent(components["sens_rhs_block"], 8))
+        parts.append("\n    };\n")
+        parts.append(
+            "    let jac_final = |y: &diffsol::NalgebraVec<f64>, p: &diffsol::NalgebraVec<f64>, "
+            "t: f64, v: &diffsol::NalgebraVec<f64>, jv: &mut diffsol::NalgebraVec<f64>| {\n"
+        )
+        parts.append("        for i in 0..jv.len() { jv[i] = 0.0; }\n")
+        parts.append(self._reindent(components["sens_p_extract"], 8))
+        parts.append("\n")
+        parts.append(self._reindent(components["sens_species_extract"], 8))
+        parts.append("\n")
+        if components.get("sens_assignment_rules", "").strip():
+            parts.append(self._reindent(components["sens_assignment_rules"], 8))
+            parts.append("\n")
+        parts.append(self._reindent(components["sens_temp_vars"], 8))
+        parts.append("\n")
+        parts.append(self._reindent(components["sens_jac_block"], 8))
+        parts.append("\n    };\n")
+        parts.append(self._reindent(components.get("sens_init_block", ""), 4))
+        parts.append("\n")
+
+        parts.append(
+            "    let final_problem = OdeBuilder::<M>::new()\n"
+            "        .t0(config.start_time)\n"
+            "        .p(cp_final)\n"
+            "        .rhs_implicit(rhs_final, jac_final)\n"
+            f"        .init(init_fn, {n_species})\n"
+            "        .build()\n"
+            "        .unwrap();\n\n"
+        )
+
+        parts.append("    let mut final_solver = final_problem.bdf::<LS>().unwrap();\n")
+        parts.append("    let final_sol = match final_solver.solve_dense(&t_eval) {\n")
+        parts.append("        Ok(r) => r,\n")
+        parts.append("        Err(e) => {\n")
+        parts.append('            return reverse_dosimetry_error(&format!("Final simulation error: {:?}", e));\n')
+        parts.append("        }\n")
+        parts.append("    };\n\n")
+
+        parts.append("    let mut fitted_species: HashMap<String, Vec<f64>> = HashMap::new();\n")
+        for idx, s_id in enumerate(species_list):
+            parts.append(f'    {{\n')
+            parts.append(f'        let mut vals = Vec::with_capacity(t_eval.len());\n')
+            parts.append(f'        for t_idx in 0..t_eval.len() {{ vals.push(final_sol[({idx}, t_idx)]); }}\n')
+            parts.append(f'        fitted_species.insert("{s_id}".to_string(), vals);\n')
+            parts.append(f'    }}\n')
+
+        parts.append(
+            "\n    let result = ReverseDosimetryResult {\n"
+            "        optimal_parameters,\n"
+            "        time: t_eval,\n"
+            "        fitted_species,\n"
+            "        residual: best_residual,\n"
+            "        iterations: iteration,\n"
+            "        converged,\n"
+            "        error: None,\n"
+            "    };\n"
+            "    serde_json::to_string(&result).unwrap()\n"
+            "}\n\n"
+        )
+        return "".join(parts)
+
     def create_minimal_template(self, model_name: str) -> str:
         """Create a minimal Rust template for testing
 
