@@ -286,6 +286,109 @@ class RustBlockGenerator:
 
         return "\n".join(init_code)
 
+    # ------------------------------------------------------------------
+    # Sensitivity / Reverse-Dosimetry code generation
+    # ------------------------------------------------------------------
+
+    def generate_p_vector_extraction(
+        self,
+        param_order: List[str],
+        param_defaults: Dict[str, float],
+    ) -> str:
+        """Generate code to build the diffsol ``p`` vector from config.
+
+        Returns two blocks:
+        1. ``p_build`` – builds ``Vec<f64>`` from ``config.parameters``
+        2. ``p_extract`` – ``let name = p[idx];`` lines for use inside closures
+        """
+        def _default(value):
+            return "0.0" if value is None else f"{float(value)}f64"
+
+        build_lines = ["    let p_values: Vec<f64> = vec!["]
+        for name in param_order:
+            default = param_defaults.get(name)
+            build_lines.append(
+                f'        config.parameters.get("{name}").copied()'
+                f".unwrap_or({_default(default)}),"
+            )
+        build_lines.append("    ];")
+        return "\n".join(build_lines)
+
+    def generate_p_extract_inside_closure(
+        self, param_order: List[str]
+    ) -> str:
+        """Generate ``let name = p[idx];`` lines for inside closures."""
+        lines = []
+        for idx, name in enumerate(param_order):
+            lines.append(f"        let {name} = p[{idx}];")
+        return "\n".join(lines)
+
+    def generate_sensitivity_closure(
+        self,
+        sens_elements: List,
+        sens_indices: List[Tuple[int, int]],
+        replacements: List[Tuple],
+        n_species: int,
+    ) -> str:
+        """Generate the ``rhs_sens`` closure: (∂f/∂p)·v product.
+
+        For each non-zero ∂f_i/∂p_j, emits ``sv[i] += expr * v[j];``.
+        """
+        lines = []
+        lines.append("        for i in 0..sv.len() { sv[i] = 0.0; }")
+
+        if replacements:
+            for sym, expr in replacements:
+                rust_expr = self.code_gen.generate_code_with_formatting(expr)
+                lines.append(f"        let {sym} = {rust_expr};")
+
+        for k, (row, col) in enumerate(sens_indices):
+            expr = sens_elements[k]
+            term = self.code_gen.generate(expr)
+            lines.append(f"        sv[{row}] += ({term}) * v[{col}];")
+
+        return "\n".join(lines)
+
+    def generate_adjoint_jacobian(
+        self,
+        jac_elements: List,
+        jac_indices: List[Tuple[int, int]],
+    ) -> str:
+        """Generate J^T·v product for adjoint (transposed sparse Jacobian).
+
+        ``jv[col] += expr * v[row]`` (note: indices are already transposed).
+        """
+        lines = ["        for i in 0..jv.len() { jv[i] = 0.0; }"]
+        for k, (row, col) in enumerate(jac_indices):
+            expr = jac_elements[k]
+            term = self.code_gen.generate(expr)
+            lines.append(f"        jv[{row}] += ({term}) * v[{col}];")
+        return "\n".join(lines)
+
+    def generate_sens_adjoint_closure(
+        self,
+        sens_elements: List,
+        sens_indices: List[Tuple[int, int]],
+        replacements: List[Tuple],
+    ) -> str:
+        """Generate (∂f/∂p)^T·v product for adjoint.
+
+        Indices are already transposed: (param_idx, species_idx).
+        ``sv[param_idx] += expr * v[species_idx]``
+        """
+        lines = ["        for i in 0..sv.len() { sv[i] = 0.0; }"]
+
+        if replacements:
+            for sym, expr in replacements:
+                rust_expr = self.code_gen.generate_code_with_formatting(expr)
+                lines.append(f"        let {sym} = {rust_expr};")
+
+        for k, (row, col) in enumerate(sens_indices):
+            expr = sens_elements[k]
+            term = self.code_gen.generate(expr)
+            lines.append(f"        sv[{row}] += ({term}) * v[{col}];")
+        return "\n".join(lines)
+
     def generate_metadata_functions(
         self,
         model_name: str,
