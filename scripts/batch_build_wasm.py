@@ -31,6 +31,10 @@ class WasmBuildResult:
     stage: str = "ok"
     species: Optional[int] = None
     reactions: Optional[int] = None
+    rate_rules: Optional[int] = None
+    n_state: Optional[int] = None
+    nonzero_rhs: Optional[int] = None
+    nonzero_jac: Optional[int] = None
     wasm_bytes: Optional[int] = None
     error: Optional[str] = None
     details: List[str] = field(default_factory=list)
@@ -111,6 +115,7 @@ def build_wasm(
         info = converter.get_model_info()
         with contextlib.redirect_stdout(io.StringIO()):
             rust_code = converter.convert(model_name, wasm=True)
+        ode_stats = converter.get_ode_stats()
     except Exception as exc:
         if verbose:
             traceback.print_exc()
@@ -119,6 +124,30 @@ def build_wasm(
             status="FAIL",
             stage="convert",
             error=str(exc),
+        )
+
+    # Numeric regression guard: a model that parses and even compiles but has
+    # an all-zero ODE (e.g. rate rules silently dropped) integrates to a flat
+    # line. Catch that here instead of shipping a dead model.
+    if ode_stats["nonzero_rhs"] == 0 or ode_stats["nonzero_jac"] == 0:
+        if keep_failures_dir is not None:
+            keep_failures_dir.mkdir(parents=True, exist_ok=True)
+            (keep_failures_dir / f"{model_name}.rs").write_text(rust_code, encoding="utf-8")
+        return WasmBuildResult(
+            file=sbml_path.name,
+            status="FAIL",
+            stage="no_dynamics",
+            species=info["num_species"],
+            reactions=info["num_reactions"],
+            rate_rules=info.get("num_rate_rules"),
+            n_state=ode_stats["n_state"],
+            nonzero_rhs=ode_stats["nonzero_rhs"],
+            nonzero_jac=ode_stats["nonzero_jac"],
+            error=(
+                f"Degenerate ODE: nonzero_rhs={ode_stats['nonzero_rhs']}, "
+                f"nonzero_jac={ode_stats['nonzero_jac']} "
+                f"(state={ode_stats['n_state']})"
+            ),
         )
 
     if re.search(r"let\s+\w+\s*=\s*;", rust_code):
@@ -136,6 +165,10 @@ def build_wasm(
             stage="codegen",
             species=info["num_species"],
             reactions=info["num_reactions"],
+            rate_rules=info.get("num_rate_rules"),
+            n_state=ode_stats["n_state"],
+            nonzero_rhs=ode_stats["nonzero_rhs"],
+            nonzero_jac=ode_stats["nonzero_jac"],
             error="Generated invalid Rust (empty assignment)",
             details=bad_lines[:5],
         )
@@ -168,6 +201,10 @@ def build_wasm(
                 stage="wasm_build",
                 species=info["num_species"],
                 reactions=info["num_reactions"],
+                rate_rules=info.get("num_rate_rules"),
+                n_state=ode_stats["n_state"],
+                nonzero_rhs=ode_stats["nonzero_rhs"],
+                nonzero_jac=ode_stats["nonzero_jac"],
                 error=details[0].splitlines()[0] if details else "wasm-pack build failed",
                 details=details,
             )
@@ -181,6 +218,10 @@ def build_wasm(
         stage="ok",
         species=info["num_species"],
         reactions=info["num_reactions"],
+        rate_rules=info.get("num_rate_rules"),
+        n_state=ode_stats["n_state"],
+        nonzero_rhs=ode_stats["nonzero_rhs"],
+        nonzero_jac=ode_stats["nonzero_jac"],
         wasm_bytes=wasm_bytes,
     )
 
@@ -229,6 +270,11 @@ def write_report(report_path: Path, results: List[WasmBuildResult]) -> None:
         lines.append(f"Stage: {result.stage}")
         if result.species is not None:
             lines.append(f"Species: {result.species}, Reactions: {result.reactions}")
+        if result.rate_rules is not None:
+            lines.append(
+                f"Rate rules: {result.rate_rules}, State vars: {result.n_state}, "
+                f"Non-zero RHS: {result.nonzero_rhs}, Non-zero Jacobian: {result.nonzero_jac}"
+            )
         if result.wasm_bytes is not None:
             lines.append(f"WASM size: {result.wasm_bytes} bytes")
         if result.error:
@@ -252,9 +298,12 @@ def main() -> int:
         print(f"Error: build script not found: {args.build_script}", file=sys.stderr)
         return 1
 
-    sbml_files = sorted(args.input.glob("*.sbml"))
+    sbml_files = sorted(
+        p for p in args.input.iterdir()
+        if p.is_file() and p.suffix.lower() in (".sbml", ".xml")
+    )
     if not sbml_files:
-        print(f"Error: no .sbml files found in {args.input}", file=sys.stderr)
+        print(f"Error: no .sbml/.xml files found in {args.input}", file=sys.stderr)
         return 1
 
     results = [

@@ -7,6 +7,7 @@ from .sbml_model import (
     Compartment,
     Reaction,
     FunctionDefinition,
+    RateRule,
     SbmlModel
 )
 
@@ -16,5 +17,6 @@ __all__ = [
     'Compartment',
     'Reaction',
     'FunctionDefinition',
+    'RateRule',
     'SbmlModel'
 ]

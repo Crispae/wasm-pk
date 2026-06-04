@@ -6,14 +6,19 @@ from typing import List, Tuple, Dict
 
 
 class JacobianBuilder:
-    """Computes Jacobian matrix for ODE system"""
+    """Computes the Jacobian for an ODE system over the state vector.
+
+    The "species" naming is historical; this differentiates with respect to
+    every state variable it is given, which includes parameters/compartments
+    promoted to state by a rate rule.
+    """
 
     def __init__(self, species_symbols: Dict[str, sympy.Symbol], species_list: List[str]):
         """Initialize Jacobian builder
 
         Args:
-            species_symbols: Dictionary mapping species IDs to SymPy symbols
-            species_list: Ordered list of species IDs (defines matrix order)
+            species_symbols: Dictionary mapping state-variable IDs to SymPy symbols
+            species_list: Ordered list of state-variable IDs (defines matrix order)
         """
         self.species_symbols = species_symbols
         self.species_list = species_list

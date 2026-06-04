@@ -53,6 +53,13 @@ class FunctionDefinition:
     math_string: str
 
 
+@dataclass
+class RateRule:
+    """Represents an SBML rate rule (d(variable)/dt = math)"""
+    variable: str
+    math: str
+
+
 class SbmlModel:
     """Complete SBML model representation"""
 
@@ -63,6 +70,11 @@ class SbmlModel:
         self.compartments: Dict[str, Compartment] = {}
         self.reactions: Dict[str, Reaction] = {}
         self.functions: Dict[str, FunctionDefinition] = {}
+        # Rate rules keyed by the variable they integrate.
+        self.rate_rules: Dict[str, RateRule] = {}
+        # Set of variables (species/parameters/compartments) defined by an
+        # assignment rule; these are algebraic, never state variables.
+        self.assignment_rule_targets: set = set()
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'SbmlModel':
@@ -78,12 +90,20 @@ class SbmlModel:
 
         # Parse species
         for species_id, species_data in data.get("species", {}).items():
+            # The parser serialises the boundary flag as ``isBoundarySpecies``
+            # (see sbmlParser.dataclasses.SpeciesData.ToDictionary). Accept the
+            # legacy ``boundaryCondition`` key as a fallback for hand-written
+            # dictionaries / tests.
+            boundary = species_data.get(
+                "isBoundarySpecies",
+                species_data.get("boundaryCondition", False),
+            )
             model.species[species_id] = Species(
                 id=species_id,
                 name=species_data.get("name", species_id),
                 compartment=species_data.get("compartment", "default"),
                 initial_amount=species_data.get("value", 0.0),  # Parser stores as "value"
-                boundary_condition=species_data.get("boundaryCondition", False),
+                boundary_condition=bool(boundary),
                 has_only_substance_units=species_data.get("hasOnlySubstanceUnits", False)
             )
 
@@ -123,6 +143,22 @@ class SbmlModel:
                 arguments=func_data.get("arguments", []),
                 math_string=func_data.get("mathString", "0")
             )
+
+        # Parse rate rules (keyed by the variable they integrate)
+        for rule_data in data.get("rateRules", {}).values():
+            variable = rule_data.get("variable")
+            if not variable:
+                continue
+            model.rate_rules[variable] = RateRule(
+                variable=variable,
+                math=rule_data.get("math", "0"),
+            )
+
+        # Record assignment-rule targets (algebraic variables)
+        for rule_data in data.get("assignmentRules", {}).values():
+            variable = rule_data.get("variable")
+            if variable:
+                model.assignment_rule_targets.add(variable)
 
         return model
 
