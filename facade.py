@@ -38,8 +38,8 @@ class SbmlToRustConverter:
         # Initialize model
         self.model = SbmlModel.from_dict(model_data)
 
-        # Create mappings
-        self.species_map = {s_id: i for i, s_id in enumerate(self.model.species.keys())}
+        # Full species list (used for metadata / UI), independent of which
+        # species actually participate in the ODE state vector.
         self.species_list = list(self.model.species.keys())
 
         self.params_map = {p_id: p.value for p_id, p in self.model.parameters.items()}
@@ -48,13 +48,61 @@ class SbmlToRustConverter:
             c_id: c.size for c_id, c in self.model.compartments.items()
         }
 
-        # Create symbols
+        # The integrator state vector generalises "species": it is the set of
+        # variables that have a time derivative. This is species driven by
+        # reactions/rate rules plus any parameter/compartment promoted to a
+        # state variable by a rate rule. See ``_compute_state_variables``.
+        self.state_list = self._compute_state_variables()
+        self.state_map = {name: i for i, name in enumerate(self.state_list)}
+
+        # Symbols for every identifier so the expression parser can resolve
+        # references regardless of role (species, parameter, compartment).
         self.sym_species = {s: sympy.Symbol(s) for s in self.species_list}
         self.sym_params = {p: sympy.Symbol(p) for p in self.params_map}
         self.sym_compartments = {c: sympy.Symbol(c) for c in self.compartments_map}
+        # Symbols for the state vector (a subset/superset of species).
+        self.sym_state = {name: sympy.Symbol(name) for name in self.state_list}
+
+        # Backwards-compatible alias: several call sites historically used
+        # ``species_map`` to mean "state index map".
+        self.species_map = self.state_map
 
         # Setup components
         self._setup_components()
+
+    def _compute_state_variables(self):
+        """Determine the ODE state vector generically from SBML semantics.
+
+        A variable has a time derivative (is a state variable) iff:
+          - it is a species that is not an assignment-rule target and is either
+            non-boundary or driven by a rate rule; or
+          - it is a parameter/compartment that is the target of a rate rule
+            (promoted to a state variable, e.g. cumulative-dose accumulators).
+
+        Returns an ordered list: kept species first (preserving SBML order),
+        then promoted parameters/compartments in rate-rule declaration order.
+        """
+        rate_targets = set(self.model.rate_rules.keys())
+        assign_targets = self.model.assignment_rule_targets
+
+        state: list = []
+        for s_id, species in self.model.species.items():
+            if s_id in assign_targets:
+                # Determined algebraically; not an integrated state.
+                continue
+            if species.boundary_condition and s_id not in rate_targets:
+                # Boundary species without a rate rule is held constant.
+                continue
+            state.append(s_id)
+
+        # Promote any non-species variable that has a rate rule.
+        for var in self.model.rate_rules.keys():
+            if var in self.model.species:
+                continue
+            if var in self.params_map or var in self.compartments_map:
+                state.append(var)
+
+        return state
 
     def _setup_components(self):
         """Initialize all pipeline components"""
@@ -75,8 +123,10 @@ class SbmlToRustConverter:
         # Initialize components
         self.expression_parser = SbmlExpressionParser(context, functions_dict)
         self.assignment_processor = AssignmentRuleProcessor(self.expression_parser)
-        self.ode_builder = OdeSystemBuilder(self.species_map, self.expression_parser)
-        self.jacobian_builder = JacobianBuilder(self.sym_species, self.species_list)
+        # ODE/Jacobian operate over the full state vector (species + promoted
+        # parameters/compartments), not just species.
+        self.ode_builder = OdeSystemBuilder(self.state_map, self.expression_parser)
+        self.jacobian_builder = JacobianBuilder(self.sym_state, self.state_list)
         self.optimizer = SymbolicOptimizer(optimization_level=2)
         self.code_generator = RustBlockGenerator()
         self.event_generator = EventCodeGenerator(
@@ -114,17 +164,32 @@ class SbmlToRustConverter:
             f"{len(dynamic_subs)} dynamic (inlined into ODE)"
         )
 
-        # 2. Build ODE system
+        # 2. Build ODE system. Reactions supply fluxes; rate rules directly
+        # define d(variable)/dt and take precedence over flux for their target.
         print("Building ODE system...")
-        ode_system = self.ode_builder.build_ode_system(self.model_data["reactions"])
+        rate_rule_math = {
+            var: rr.math for var, rr in self.model.rate_rules.items()
+        }
+        boundary_species = {
+            s_id for s_id, sp in self.model.species.items() if sp.boundary_condition
+        }
+        ode_system = self.ode_builder.build_ode_system(
+            self.model_data.get("reactions", {}),
+            rate_rules=rate_rule_math,
+            boundary_species=boundary_species,
+        )
 
         if dynamic_subs:
             ode_system = [expr.xreplace(dynamic_subs) for expr in ode_system]
+
+        # Stash for downstream stats / regression checks.
+        self._last_ode_system = ode_system
 
         # 3. Compute Jacobian
         jacobian_elements, jac_indices = self.jacobian_builder.compute_sparse_jacobian(
             ode_system
         )
+        self._last_jac_indices = jac_indices
 
         # 4. Optimize expressions (combined optimization)
         replacements, reduced_ode, reduced_jac = self.optimizer.optimize_combined(
@@ -212,25 +277,30 @@ class SbmlToRustConverter:
     def _split_assignment_rules(self, assignment_rules):
         """Split assignment rules into static and dynamic groups.
 
-        A rule is *dynamic* if its expression transitively depends on any
-        species symbol. Dynamic rules are returned as a substitution mapping
-        ``{Symbol(var): expanded_expr}`` where each expression has already had
-        previously-seen dynamic rules substituted into it, so a single
-        ``xreplace`` pass on the ODE expressions fully resolves every dynamic
-        reference.
+        A rule is *dynamic* if its expression transitively depends on the
+        integrator state (any state variable), on simulation time ``t``, or on
+        another dynamic rule. Dynamic rules are returned as a substitution
+        mapping ``{Symbol(var): expanded_expr}`` where each expression has
+        already had previously-seen dynamic rules substituted into it, so a
+        single ``xreplace`` pass on the ODE expressions fully resolves every
+        dynamic reference.
 
-        Static rules are returned in the original topological order and are
-        safe to emit at outer scope (after ``initial_assignments``).
+        Static rules depend only on constants/parameters and are safe to emit
+        once at outer scope (after ``initial_assignments``). Anything touching
+        state or time must instead be evaluated inside the RHS/Jacobian
+        closures, where ``y[...]`` and ``t`` are in scope.
         """
-        species_symbols = set(self.sym_species.values())
+        state_symbols = set(self.sym_state.values())
+        t_sym = self.expression_parser.context.get("t", sympy.Symbol("t"))
         static_rules = []
         dynamic_subs: Dict[sympy.Symbol, sympy.Expr] = {}
 
         for var, expr in assignment_rules:
             free = expr.free_symbols
-            depends_on_species = any(sym in species_symbols for sym in free)
+            depends_on_state = any(sym in state_symbols for sym in free)
+            depends_on_time = t_sym in free
             depends_on_dynamic = any(sym in dynamic_subs for sym in free)
-            if depends_on_species or depends_on_dynamic:
+            if depends_on_state or depends_on_time or depends_on_dynamic:
                 expanded = expr.xreplace(dynamic_subs) if dynamic_subs else expr
                 dynamic_subs[sympy.Symbol(var)] = expanded
             else:
@@ -266,21 +336,32 @@ class SbmlToRustConverter:
         initial_assigned_vars = {ia.get("variable") for ia in initial_assignments.values() if ia.get("variable")}
         all_assigned_vars = assigned_vars | initial_assigned_vars
 
+        # State variables (species + promoted params/compartments) are computed
+        # inside the closures as ``y[idx]``; they must never be emitted as
+        # outer-scope parameter lookups or as outer ``let`` bindings.
+        state_set = set(self.state_list)
+
         # Merge static assignment rules with initial assignments and
         # topologically sort the combined set. SBML allows interleaved
         # dependencies between the two (an initial assignment may use a value
         # computed by an assignment rule and vice versa), so a single combined
         # ordering is the only safe way to emit them at outer scope.
-        merged_outer_assignments = self._merge_outer_assignments(
-            assignment_rules, initial_assignments
-        )
+        merged_outer_assignments = [
+            (var, expr)
+            for var, expr in self._merge_outer_assignments(
+                assignment_rules, initial_assignments
+            )
+            if var not in state_set
+        ]
 
-        # Filter params and compartments to exclude assigned variables
+        # Filter params and compartments to exclude assigned variables and any
+        # variable promoted into the state vector.
+        excluded = all_assigned_vars | state_set
         filtered_params = {
-            k: v for k, v in self.params_map.items() if k not in all_assigned_vars
+            k: v for k, v in self.params_map.items() if k not in excluded
         }
         filtered_compartments = {
-            k: v for k, v in self.compartments_map.items() if k not in all_assigned_vars
+            k: v for k, v in self.compartments_map.items() if k not in excluded
         }
 
         # Extract species initial amounts from model
@@ -288,6 +369,19 @@ class SbmlToRustConverter:
             s_id: species.initial_amount
             for s_id, species in self.model.species.items()
         }
+
+        # Initial values for the full state vector. Species use their initial
+        # amount; promoted parameters/compartments seed from their default.
+        state_initial_values = {}
+        for name in self.state_list:
+            if name in self.model.species:
+                state_initial_values[name] = species_initial_amounts.get(name, 0.0)
+            elif name in self.params_map:
+                state_initial_values[name] = self.params_map.get(name)
+            elif name in self.compartments_map:
+                state_initial_values[name] = self.compartments_map.get(name)
+            else:
+                state_initial_values[name] = 0.0
 
         # Generate struct fields (with initial amount options)
         species_fields, param_fields = self.template_manager.generate_struct_fields(
@@ -306,7 +400,7 @@ class SbmlToRustConverter:
             ),
             "initial_assignments": "",
             "species_extract": self.code_generator.generate_species_extraction(
-                self.species_map
+                self.state_map
             ),
             "temp_vars": self.code_generator.generate_temp_vars(replacements),
             "rhs_block": self.code_generator.generate_derivatives(reduced_ode),
@@ -314,23 +408,23 @@ class SbmlToRustConverter:
                 reduced_jac, jac_indices
             ),
             "init_block": self.code_generator.generate_init_function(
-                self.species_list, self.species_map, species_initial_amounts
+                self.state_list, self.state_map, state_initial_values
             ),
             "result_vectors_init": self.code_generator.generate_result_vectors_init(
-                self.species_list
+                self.state_list
             ),
             "initial_pushes": self.code_generator.generate_result_pushes(
-                self.species_list, indent="    "
+                self.state_list, indent="    "
             ),
             "loop_pushes": self.code_generator.generate_result_pushes(
-                self.species_list, indent="                "
+                self.state_list, indent="                "
             ),
             "map_inserts": self.code_generator.generate_hashmap_inserts(
-                self.species_list
+                self.state_list
             ),
-            "n_species": len(self.species_list),
-            "gut_idx": self.species_map.get("QGut", 5),  # Default to 5 if not found
-            "species_index_map": dict(self.species_map),
+            "n_species": len(self.state_list),
+            "gut_idx": self.state_map.get("QGut", 0),  # Default to 0 if not found
+            "species_index_map": dict(self.state_map),
         }
 
         # Add metadata functions for UI/tools
@@ -366,7 +460,34 @@ class SbmlToRustConverter:
             "num_compartments": len(self.model.compartments),
             "num_reactions": len(self.model.reactions),
             "num_functions": len(self.model.functions),
+            "num_rate_rules": len(self.model.rate_rules),
+            "num_state": len(self.state_list),
             "species_list": self.species_list,
+            "state_list": list(self.state_list),
+        }
+
+    def get_ode_stats(self) -> Dict[str, Any]:
+        """Return dynamics statistics from the most recent ``convert`` call.
+
+        Used by the regression harness to catch the "silent all-zero ODE"
+        failure mode (e.g. rate-rule-only models whose rate rules were never
+        wired into the system).
+
+        Returns:
+            Dict with ``n_state``, ``nonzero_rhs`` (number of state equations
+            whose RHS is not identically zero) and ``nonzero_jac`` (number of
+            non-zero Jacobian entries).
+        """
+        ode_system = getattr(self, "_last_ode_system", None)
+        jac_indices = getattr(self, "_last_jac_indices", None)
+        if ode_system is None:
+            raise RuntimeError("get_ode_stats() called before convert()")
+
+        nonzero_rhs = sum(1 for expr in ode_system if expr != 0)
+        return {
+            "n_state": len(self.state_list),
+            "nonzero_rhs": nonzero_rhs,
+            "nonzero_jac": len(jac_indices) if jac_indices is not None else 0,
         }
 
     def validate_model(self) -> bool:

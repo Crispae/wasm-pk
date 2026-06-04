@@ -170,6 +170,62 @@ class TestOdeSystemBuilder:
         with pytest.raises(KeyError):
             ode_builder.get_species_index("Unknown")
 
+    def test_rate_rule_only_model(self, ode_builder):
+        """A rate-rule-only model must produce a non-zero ODE."""
+        # No reactions; A integrates via a rate rule d(A)/dt = k1 * A
+        ode_system = ode_builder.build_ode_system(
+            {},
+            rate_rules={"A": "k1 * A"},
+        )
+
+        assert len(ode_system) == 3
+        assert ode_system[0] == sympy.Symbol("k1") * sympy.Symbol("A")
+        assert ode_system[1] == sympy.Float(0.0)
+        assert ode_system[2] == sympy.Float(0.0)
+
+    def test_rate_rule_overrides_reaction_flux(self, ode_builder):
+        """A rate rule on a variable replaces (does not add to) reaction flux."""
+        reactions = {
+            "R1": {
+                "reactants": [[1.0, "A"]],
+                "products": [[1.0, "B"]],
+                "rateLaw": "k1 * A",
+            }
+        }
+        # B is also governed by an explicit rate rule -> rate rule wins.
+        ode_system = ode_builder.build_ode_system(
+            reactions,
+            rate_rules={"B": "k2 * B"},
+        )
+
+        # A keeps its reaction-derived flux.
+        assert (
+            ode_system[0] - (-sympy.Symbol("k1") * sympy.Symbol("A"))
+        ).simplify() == 0
+        # B equals exactly the rate rule, not rate_rule + flux.
+        assert (
+            ode_system[1] - sympy.Symbol("k2") * sympy.Symbol("B")
+        ).simplify() == 0
+
+    def test_boundary_species_gets_no_flux(self, ode_builder):
+        """Boundary-condition species receive no reaction contribution."""
+        reactions = {
+            "R1": {
+                "reactants": [[1.0, "A"]],
+                "products": [[1.0, "B"]],
+                "rateLaw": "k1 * A",
+            }
+        }
+        ode_system = ode_builder.build_ode_system(
+            reactions,
+            boundary_species={"A"},
+        )
+
+        # A is a boundary species -> held constant (no flux).
+        assert ode_system[0] == sympy.Float(0.0)
+        # B still receives the product flux.
+        assert ode_system[1] != sympy.Float(0.0)
+
 
 
 
